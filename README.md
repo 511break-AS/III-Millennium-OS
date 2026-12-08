@@ -1,3 +1,4 @@
+<img width="1023" height="770" alt="Screenshot 2026-12-08 alle 01 27 46" src="https://github.com/user-attachments/assets/bce29126-bcd6-4c71-8f61-10c304fc6bd4" />
 # 💿 Third-Millennium OS (III-Millennium) x86
 
 ## V 0.1 Alpha
@@ -60,8 +61,7 @@ The desktop is a user-space app (`de.edxi`) that composes the windows the apps d
 * **Graphics engine:** a proportional font covering all of Latin-9 (accented letters, €), an **SVG renderer** (paths, gradients, clipping, masks, filters, transforms) used for every icon, and a **JPEG decoder**.
 
 
-<img width="1023" height="770" alt="Screenshot 2026-12-08 alle 01 29 19" src="https://github.com/user-attachments/assets/b55d232c-a0a6-40c7-a378-e58f2aa7c9b9" />
-
+<img width="1023" height="770" alt="Screenshot 2026-12-08 alle 01 27 46" src="https://github.com/user-attachments/assets/4fb56c56-085a-403c-a206-a13c4048e369" />
 
 
 ---
@@ -93,6 +93,10 @@ The C library every app links with, written from scratch:
   * **TanksRT**: eight against eight among sandstone walls, two teams evolving in real time;
   * **Meadow**: an ecosystem where grazers and hunters learn to live and survive.
 * **Install:** puts the system on a hard disk (when running from a USB stick).
+
+
+<img width="775" height="668" alt="Screenshot 2026-12-08 alle 01 53 48" src="https://github.com/user-attachments/assets/0c306d42-335b-4144-8f0e-7277440557bf" />
+
 
 ---
 
