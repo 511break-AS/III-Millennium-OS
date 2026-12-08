@@ -8,7 +8,7 @@
 
 🌐 **Official website:** [thornmind.it/os](https://thornmind.it/os)
 
-<img width="4096" height="4096" alt="third-millennium-logo-4096" src="https://github.com/user-attachments/assets/a51cd917-6086-47da-a49b-6240e7efedd6" />
+<img width="500" height="500" alt="third-millennium-logo-4096" src="https://github.com/user-attachments/assets/a51cd917-6086-47da-a49b-6240e7efedd6" />
 
 
 **Third-Millennium OS** is an experimental 32-bit (x86) operating system written entirely from scratch (bare-metal) in C and Assembly.
