@@ -20,7 +20,7 @@
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -c antem_libc/stdlib.c -o stdlib.o
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -c antem_libc/string.c -o string.o
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -I./antem_libc -c calculator.c -o calculator.o
-// i686-elf-ld -T app_linker.ld calculator.o stdio.o stdlib.o string.o -o calculator.bin
+// i686-elf-ld -T app_linker.ld calculator.o stdio.o stdlib.o string.o gui_surface.o gfx_app.o -o calculator.bin
 // cat header_gui.bin calculator.bin > calculator.edxi
 // e2cp calculator.edxi disk.img:/apps/calculator.edxi
 //
@@ -94,7 +94,7 @@ static double parse_entry(const char* s) {
 // inutili in coda. Per restare in aritmetica a 32 bit il numero, gia'
 // arrotondato e reso intero, viene spezzato in due meta' da 8 cifre.
 static void format_number(double v, char* out) {
-    if (v != v || v >= LIMITE || v <= -LIMITE) { scopy(out, "Errore"); return; }
+    if (v != v || v >= LIMITE || v <= -LIMITE) { scopy(out, "Error"); return; }
 
     int neg = (v < 0);
     if (neg) v = -v;
@@ -260,7 +260,7 @@ static void press_sign(void) {
 }
 
 static void update_display(void) {
-    if (error)       scopy(shown, "Errore");
+    if (error)       scopy(shown, "Error");
     else if (typing) scopy(shown, entry[0] ? entry : "0");
     else             format_number(cur, shown);
 }

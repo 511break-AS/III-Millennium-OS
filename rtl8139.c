@@ -218,7 +218,7 @@ int _start(kernel_api_t* api, void* my_base) {
         }
     }
     if (!found) {
-        kapi->print_term("RTL8139: nessuna scheda trovata.");
+        kapi->print_term("RTL8139: no card found.");
         return 0;
     }
 
@@ -238,10 +238,10 @@ int _start(kernel_api_t* api, void* my_base) {
 
     // 5. Buffer nella memoria DMA: la scheda lavora con indirizzi fisici
     rx_buf = (u8*)kapi->kmalloc_dma(RX_SIZE);
-    if (!rx_buf) { kapi->print_term("RTL8139: memoria DMA esaurita."); return 0; }
+    if (!rx_buf) { kapi->print_term("RTL8139: out of DMA memory."); return 0; }
     for (int i = 0; i < 4; i++) {
         tx_buf[i] = (u8*)kapi->kmalloc_dma(TX_SIZE);
-        if (!tx_buf[i]) { kapi->print_term("RTL8139: memoria DMA esaurita."); return 0; }
+        if (!tx_buf[i]) { kapi->print_term("RTL8139: out of DMA memory."); return 0; }
         tx_used[i] = 0;
     }
     outl(io + RTL_RBSTART, (u32)rx_buf);
@@ -274,7 +274,7 @@ int _start(kernel_api_t* api, void* my_base) {
     // 11. Presentazione
     const char* hex = "0123456789ABCDEF";
     char msg[64];
-    const char* pre = "RTL8139: scheda pronta, MAC ";
+    const char* pre = "RTL8139: card ready, MAC ";
     int k = 0;
     while (*pre) msg[k++] = *pre++;
     for (int i = 0; i < 6; i++) {

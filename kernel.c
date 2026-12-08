@@ -16,7 +16,6 @@
 // <https://www.gnu.org/licenses/>.
 
 
-
 // COMPILAZIONE e AVVIO (NUOVO)
 // i686-elf-as boot.S -o boot.o
 // i686-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra
@@ -29,10 +28,19 @@
 // make run
 
 
-
 #include <stdint.h>
 #include <stddef.h>
 #include "gfx.h"
+#include "ext2.h"
+#include "config.h"
+#include "keymap.h"
+#include "antem_libc/latin9.h"   // the internal encoding
+void acpi_init(void);       // acpi.c
+void smp_init(int allowed); // smp.c: the other processors
+int smp_found(void);
+int smp_online(void);
+void isr_spurious(void);
+void acpi_poweroff(void);
 
 // ==========================================
 // FORWARD DECLARATIONS (Prototipi di base)
@@ -42,31 +50,52 @@ void* kmalloc(size_t size);
 void kfree(void* ptr);
 // --- FIRME PER IL DRIVER AUDIO ---
 void* kmalloc_dma(size_t size);
-int ext2_read_file(const char* full_path, char* dest_buffer, int max_size, uint32_t* out_file_size);
 void kfree_dma(void* ptr);
 void sleep(uint32_t ms);
 
 // --- VARIABILI GLOBALI DI STATO ---
 volatile uint32_t system_ticks = 0;
-volatile int refresh_requested = 0;
 
 
 // DEFINIZIONI COLORI STANDARD
 #define COLOR_SKY_BLUE 0xFFC0C0C0  // C'è scritto skyblue ma in realtà è grigio. (c'è nebbia al nord!)
 
 
-
 // --- VARIABILI GLOBALI PER LA BOOTSCREEN ---
-char* bootscreen_logo_raw = 0;  // L'immagine grezza caricata dal disco
-uint32_t bootscreen_logo_w = 0; // Larghezza
-uint32_t bootscreen_logo_h = 0; // Altezza
-uint32_t bootscreen_pixel_offset = 0; // Offset dei pixel
+// The system's logo, drawn from its SVG once the disk is there (see THE
+// BOOT SCREEN): its pixels (straight alpha), cropped to its shapes
+static uint32_t* bootscreen_logo_px = 0;
+static int bootscreen_logo_w = 0, bootscreen_logo_h = 0;
+#define BOOT_BG 0xFFFFFFFF                  // the boot screen is white
 
 
 // ==========================================
 // MMU E MEMORIA VIRTUALE (PAGING)
 // ==========================================
 uint32_t page_directory[1024] __attribute__((aligned(4096)));
+
+// KMAP (29-11-2026). The kernel sees the physical memory below 1 GB as it is
+// (identity). Above, from USER_BASE, the apps' zone is mapped over it at
+// every switch, so RAM above 1 GB (which the apps get first) is reached
+// through a window of its own, as Linux does with its "high memory":
+// kmap(phys, slot) puts that page in slot's place in a 4 MB region that
+// nothing else uses (0xFF400000: the firmware's flash aliases, never
+// touched) and returns where it is. Only the processor holding the kernel
+// lock uses it, and every kmap flushes its own page (invlpg); the slots
+// keep two pages at once apart (a copy) and the page fault handler apart.
+#define KMAP_PDE   1021
+#define KMAP_BASE  ((uint32_t)KMAP_PDE << 22)
+#define KMAP_COPY_FROM 0
+#define KMAP_COPY_TO   1
+#define KMAP_FAULT     2
+static uint32_t kmap_pt[1024] __attribute__((aligned(4096)));
+static void* kmap(uint32_t phys, int slot) {
+    if (phys < 0x40000000u) return (void*)phys;        // low memory: as it is
+    uint32_t va = KMAP_BASE + (uint32_t)slot * 4096;
+    kmap_pt[slot] = (phys & 0xFFFFF000u) | 0x03;
+    asm volatile("invlpg (%0)" :: "r"(va) : "memory");
+    return (void*)(va + (phys & 0xFFF));
+}
 
 
 void init_paging() {
@@ -79,6 +108,9 @@ void init_paging() {
         page_directory[i] = (i * 0x400000U) | 0x83; // Present, R/W, 4MB Page
     }
 
+    // The kmap window (see KMAP below) instead of the identity there
+    page_directory[KMAP_PDE] = (uint32_t)kmap_pt | 0x03;
+
     // 3. Carichiamo la Directory e accendiamo la Memoria Virtuale!
     asm volatile("mov %0, %%cr3":: "r"(page_directory));
     uint32_t cr0; asm volatile("mov %%cr0, %0": "=r"(cr0));
@@ -86,20 +118,48 @@ void init_paging() {
 }
 
 // ==========================================
+// WRITE-COMBINING FOR THE SCREEN
+// On a real PC the BIOS usually leaves the video memory uncached: every
+// write the CPU makes waits for the bus, and copying a frame to the screen
+// crawls. Write-combining gathers the writes and sends them in bursts, many
+// times faster for exactly this job. The PAT (page attribute table, since
+// the Pentium III) chooses it per page: its entry 1 becomes write-combining
+// and only the screen's pages point at it (the PWT bit, which nothing else
+// in the system sets), both in the kernel's map and in the app holding the
+// screen. Under QEMU it changes nothing: its video memory is plain RAM.
+// ==========================================
+static uint32_t fb_page_flags = 0;      // 0x08 (PWT) once PAT entry 1 is write-combining
+static void fb_wc_mark(void);
+
+static void fb_write_combining(void) {
+    uint32_t a, b, c, d;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    if (!(d & (1u << 16))) return;      // no PAT
+    uint32_t lo, hi;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x277));
+    lo = (lo & ~0x0000FF00u) | (0x01u << 8);          // PA1 = write-combining
+    asm volatile("wbinvd");
+    asm volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(0x277));
+    asm volatile("wbinvd");
+    fb_page_flags = 0x08;
+    fb_wc_mark();
+}
+
+// The kernel's own map of the screen (4 MB pages, identity mapped): the
+// pages the screen's rows cover at its present size (again when it grows)
+static void fb_wc_mark(void) {
+    if (!fb_page_flags) return;
+    uint32_t bytes = (uint32_t)(fb_pitch ? fb_pitch : fb_width) * (uint32_t)fb_height * 4;
+    for (uint32_t addr = (uint32_t)fb & ~0x3FFFFFu; addr < (uint32_t)fb + bytes; addr += 0x400000u)
+        page_directory[addr >> 22] |= 0x08;
+    asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+}
+
+// ==========================================
 // INFORMAZIONI HARDWARE DISCO FISSO
 // ==========================================
-uint32_t ata_drive_capacity_sectors = 0;
-uint32_t ata_drive_capacity_mb = 0;
-char ata_drive_model[41];
-
-
-// ==========================================
-// INFORMAZIONI MOUNT EXT2 (Mappa Block Groups)
-// ==========================================
-uint32_t ext2_blocks_per_group = 0;
-uint32_t ext2_inodes_per_group = 0;
-uint32_t ext2_total_groups = 0;
-uint32_t ext2_bgdt_lba = 4; // LBA della Block Group Descriptor Table
+// (The disks, the ATA driver and the partitions live further down, in the
+// BLOCK DEVICES section.)
 
 
 // ==========================================
@@ -148,434 +208,415 @@ void register_net_driver(void* ops) {
 // ==========================================
 // KERNEL API TABLE (Per i Driver)
 // ==========================================
-// Questa struttura è il "dizionario" che passeremo ai driver esterni.
-typedef struct {
-    void (*print_term)(const char*);
-    void* (*kmalloc)(size_t);
-    void (*kfree)(void*);
-    void (*outb)(uint16_t, uint8_t);
-    uint8_t (*inb)(uint16_t);
-    void (*outw)(uint16_t, uint16_t);
-    uint16_t (*inw)(uint16_t);
-    void* (*kmalloc_dma)(size_t);
-    int (*ext2_read_file)(const char*, char*, int, uint32_t*);
-    void (*kfree_dma)(void*);
-    void (*register_audio)(void*);
-    void (*register_net)(void*);     // SEMPRE in coda: i driver gia' compilati restano validi
-} kernel_api_t;
+// The table the drivers get, and the video driver's structure: one
+// definition for the kernel and the drivers, in driver_api.h
+#include "driver_api.h"
 
 kernel_api_t driver_api;
+
+// The video driver that recognized the card (see THE SCREEN'S SIZES), or 0
+static video_driver_t* video_drv = 0;
+static void register_video_driver(video_driver_t* d) { if (!video_drv) video_drv = d; }
+uint32_t pci_read_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset);
+void pci_write_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t value);
 
 // Riempiamo il dizionario con gli indirizzi REALI delle funzioni del Kernel
 void init_driver_api() {
     driver_api.print_term = print_term;
-    driver_api.kmalloc = kmalloc;
+    driver_api.kmalloc = (void* (*)(unsigned int))kmalloc;
     driver_api.kfree = kfree;
     driver_api.outb = outb;
     driver_api.inb = inb;
     driver_api.outw = outw;
     driver_api.inw = inw;
-    driver_api.kmalloc_dma = kmalloc_dma;
+    driver_api.kmalloc_dma = (void* (*)(unsigned int))kmalloc_dma;
     driver_api.ext2_read_file = ext2_read_file;
     driver_api.kfree_dma = kfree_dma;
     driver_api.register_audio = register_audio_driver;
     driver_api.register_net = register_net_driver;
+    driver_api.pci_read32 = pci_read_dword;
+    driver_api.pci_write32 = pci_write_dword;
+    driver_api.register_video = register_video_driver;
 }
-
-// ==========================================
-// API MOUSE (Per Syscall 5)
-// ==========================================
-typedef struct {
-    int x;       // Posizione X relativa alla finestra dell'App
-    int y;       // Posizione Y relativa alla finestra dell'App
-    int clicked; // 1 se il tasto sinistro è premuto, 0 altrimenti
-    int win_id;  // Diciamo all'app QUALE finestra ha ricevuto il click
-} mouse_state_t;
-
-// ==========================================
-// API GRAFICA (Per Syscall 7)
-// ==========================================
-typedef struct {
-    int type;        // 0 = Pulisci tutto, 1 = Rettangolo, 2 = Bottone 3D, 3 = Testo
-    int x, y, w, h;  // Posizione e dimensioni relative alla finestra
-    uint32_t color1; // Colore di sfondo (o del testo se type=3)
-    uint32_t color2; // Colore del testo sul bottone
-    char text[256];   // Testo
-} gui_element_t;
-
-
-// ==========================================
-// AREA DI TESTO MULTILINEA (elemento di tipo 6)
-// ==========================================
-// Il testo di una textbox a riga singola viaggia dentro l'elemento, nei suoi
-// 256 caratteri, e l'app lo rimanda a ogni fotogramma. Per un'area multilinea
-// non basta: il testo vive in un buffer del kernel, legato alla finestra, e
-// l'app lo scrive o lo legge solo quando le serve, con syscall dedicate.
-#define TA_MAX 4          // aree di testo per finestra
-#define TA_CAP 8192       // caratteri per area
-
-typedef struct {
-    char*    buf;         // 0 = non ancora creata
-    int      len;
-    int      cursor;      // posizione del cursore nel testo
-    int      scroll;      // prima riga visibile, dopo l'andata a capo
-    uint32_t version;     // cresce a ogni modifica: entra nella firma della memoria
-} textarea_t;
-
-
-// Componenti del terminale
-// ==========================================
-// VARIABILI GLOBALI
-// ==========================================
-#define TERM_MAX_ROWS 150
-#define TERM_VIS_ROWS 16
-#define TERM_COLS 150
-
-
-// ==========================================
-// VARIABILI PER LA MACCHINA A STATI (RMDIR)
-// ==========================================
-int pending_rmdir = 0;           // 1 se stiamo aspettando una risposta (y/n)
-char pending_rmdir_path[64];     // Salva il percorso da distruggere
-
-// ==========================================
-// VARIABILI GLOBALI PROGRESS BAR E VFS LOCK
-// ==========================================
-int show_progress_bar = 0;
-uint32_t progress_current = 0;
-uint32_t progress_total = 0;
 
 // IL LUCCHETTO DEL DISCO: 0 = Libero, 1 = Occupato
 volatile int vfs_lock = 0;
-
-
-// ==========================================
-// WINDOW MANAGER E GRAFICA GLOBALE
-// ==========================================
-int mouse_x = 0;
-int mouse_y = 0;
-int is_clicking = 0;
-int prev_clicking = 0; 
-
-// --- MOTORE DI ANIMAZIONE ASINCRONO (Linear Interpolation) ---
-volatile int anim_active = 0;
-volatile int anim_x = 0, anim_y = 0, anim_w = 0, anim_h = 0;
-volatile int anim_start_x = 0, anim_start_y = 0, anim_start_w = 0, anim_start_h = 0;
-volatile int anim_target_x = 0, anim_target_y = 0, anim_target_w = 0, anim_target_h = 0;
-volatile int anim_frames_total = 0;
-volatile int anim_frames_left = 0;
-volatile int taskbar_y_offset = 5;       // Offset attuale (5 = fluttuante, 0 = ancorata in basso)
-volatile int taskbar_target_offset = 5;  // Offset desiderato
-
-// ----------------------------------------------------------------------------
-// GEOMETRIA VERTICALE DELLA TASKBAR — unica fonte di verita'.
-// Il pannello di vetro tocca sempre il bordo inferiore dello schermo: e' la sua
-// ALTEZZA a cambiare, non la posizione. Ancorata (offset 0) e' bassa e stretta,
-// cosi' gli elementi centrati finiscono a ridosso del bordo; fluttuante
-// (offset 5) e' piu' alta e gli elementi salgono.
-// Disegno e gestione dei click devono leggere da qui, altrimenti divergono.
-// ----------------------------------------------------------------------------
-#define TASKBAR_CONTENT_H 26     // altezza dei bottoni e degli altri elementi
-
-#define TASKBAR_BASE_H 30        // altezza del pannello con la barra ancorata
-
-static int taskbar_panel_h(void)   { return TASKBAR_BASE_H + taskbar_y_offset * 2; }
-
-// Posizione che il pannello avra' una volta ancorato. Serve a chi deve
-// dimensionarsi sullo stato FINALE della barra invece che su quello corrente:
-// al momento del click la barra e' ancora fluttuante e si ritira dopo, quindi
-// usare taskbar_panel_top() lascerebbe una fessura per tutta l'animazione.
-static int taskbar_panel_docked_top(void) { return fb_height - TASKBAR_BASE_H; }
-static int taskbar_panel_top(void) { return fb_height - taskbar_panel_h(); }
-static int taskbar_content_y(void) {
-    return taskbar_panel_top() + (taskbar_panel_h() - TASKBAR_CONTENT_H) / 2;
-}
-
-// Gestione Larghezza Dinamica della Taskbar
-volatile int taskbar_w = 220;            // Larghezza attuale animata (Parte compatta!)
-volatile int taskbar_target_w = 220;     // Larghezza desiderata calcolata
-
-#define MAX_WINDOWS 10
-#define WIN_TYPE_TERMINAL 1
-#define WIN_TYPE_SETTINGS 2 
-#define WIN_TYPE_START_MENU 3 // Menu
-#define WIN_TYPE_APP_GUI 4 // La tela vuota per le app EDXI
-#define WIN_TYPE_APP_MENU 5 // Sottomenu Applicazioni
-
-typedef struct {
-    int active;       
-    int type;         
-    char title[32];
-    char full_path[64]; // Percorso completo per la nuvoletta   
-    int x, y, w, h;
-    
-    // LIMITI DINAMICI DEL BOUNDING BOX
-    int min_w;
-    int min_h;
-    int base_w; // Memoria della larghezza iniziale/base richiesta dall'app
-    int base_h; // Memoria dell'altezza iniziale/base richiesta dall'app
-    // Minimo scelto dallo sviluppatore con gui_set_window_min_size.
-    // 0 = non impostato: il pavimento resta la dimensione di apertura, come prima.
-    int dev_min_w;
-    int dev_min_h;
-    
-    // CAMPI PER IL MASSIMIZZA
-    int is_maximized;
-    int is_minimized;
-    int prev_x, prev_y, prev_w, prev_h;
-
-    int creation_id;
-    int icon_id; // VARIABILE PER LE ICONE
-    int owner_pid; // Quale Processo possiede questa finestra? (0 = Kernel)
-
-    // RAM PRIVATA DI QUESTA FINESTRA
-    char t_history[TERM_MAX_ROWS][TERM_COLS];
-    char t_buffer[256];
-    int t_len;
-    int t_cursor;
-    int t_scroll;
-
-    // TELA GRAFICA DELL'APP
-    gui_element_t ui_elements[32]; // Può contenere fino a 32 bottoni/elementi grafici
-    int ui_count;
-    textarea_t ta[TA_MAX];         // aree di testo multilinea della finestra
-    int is_initializing; // La finestra resta nascosta durante il primo setup
-
-    // CACHE SCROLLBAR
-    int t_max_scrl;
-    int t_thumb_y;
-    int t_thumb_h;
-    int t_head; 
-
-    // --- MENU DELLA BARRA SUPERIORE ---
-    char menu_titles[6][24];
-    char menu_items[6][8][32];
-    int  menu_item_count[6];
-    int  menu_count;
-    int  menu_action;      // (menu * 100 + voce) + 1 ; 0 = nessuna
-
-    // --- MEMORIA DELLA FINESTRA ---
-    // I pixel della finestra gia' disegnata, riusati finche' la firma dello
-    // stato non cambia: cosi' una finestra ferma, o trascinata, non va
-    // rigenerata a ogni fotogramma.
-    uint32_t* cache;       // 0 = nessuna memoria
-    int       cache_w, cache_h;
-    uint32_t  cache_sig;   // firma dello stato con cui e' stata disegnata
-    int       cache_ok;
-
-} window_t;
-
-window_t windows[MAX_WINDOWS];
-// Menu a tendina attualmente aperto nella barra superiore.
-int open_menu_win = -1;
-int open_menu_idx = -1;
-// ----------------------------------------------------------------------------
-// MASCOTTE: dove abita e se e' in mano al mouse.
-// mascot_host: -1 = a casa, sulla taskbar; altrimenti l'indice della finestra
-// sul cui vassoio e' appoggiata.
-// La posizione di casa la scrive il render della taskbar, invece di
-// ricalcolarla: dipende dalla larghezza animata della barra e da quanti
-// pulsanti ci sono, e duplicare quel conto sarebbe una fonte di disallineamenti.
-// ----------------------------------------------------------------------------
-#define MASCOT_W 13
-#define MASCOT_H 21
-
-int mascot_host = -1;
-int mascot_drag = 0;
-int mascot_grab_dx = 0, mascot_grab_dy = 0;
-int mascot_home_x = 0, mascot_home_y = 0;
-int home_tray_cx = 0, home_tray_base = 0;   // vassoio di casa, scritto dal render
-int mascot_tip = 0;                          // nuvoletta "dove sono" aperta
-
-// Angolo in alto a sinistra della mascotte quando siede sul vassoio di una finestra
-static int mascot_seat_x(window_t* win) { return win->x + 8; }
-static int mascot_seat_y(window_t* win) { return win->y + 3; }   // 2px sopra il vassoio
-
-extern int global_active_win;   // definita subito piu' sotto
-
-// Vassoio nella barra superiore, a sinistra dei comandi della finestra
-// massimizzata. La mascotte ci siede sprofondata: ne affiora solo la testa.
-#define PANEL_TRAY_BASE 22
-#define PANEL_MASCOT_Y  8
-static int panel_tray_cx(void) { return fb_width - 100; }
-
-// Tipi di finestra che hanno un vassoio
-static int window_tray_type(int i) {
-    return windows[i].type != WIN_TYPE_TERMINAL
-        && windows[i].type != WIN_TYPE_START_MENU
-        && windows[i].type != WIN_TYPE_APP_MENU;
-}
-
-// Vassoio sulla barra del titolo: solo a finestra normale
-static int window_has_tray(int i) {
-    return windows[i].active && !windows[i].is_minimized && !windows[i].is_maximized
-        && window_tray_type(i);
-}
-
-// Vassoio nella barra superiore: solo se quella finestra e' massimizzata
-static int panel_tray_active(int i) {
-    return i >= 0 && i < MAX_WINDOWS && windows[i].active && !windows[i].is_minimized
-        && windows[i].is_maximized && window_tray_type(i);
-}
-
-// Dove si trova la mascotte in questo momento:
-//   0 = da nessuna parte: resta assegnata alla sua finestra ma non ha un posto
-//       visibile dove sedersi. Succede se la finestra e' minimizzata, oppure se
-//       e' massimizzata ma un'altra app possiede la barra superiore. Non si vede
-//       e non si afferra; il vassoio di casa vuoto dice dove si trova.
-//   1 = a casa, sul vassoio della taskbar: SOLO quando non e' assegnata a nessuno
-//   2 = sul vassoio della barra del titolo della finestra ospite
-//   3 = sul vassoio della barra superiore: l'ospite e' massimizzato e ha il
-//       fuoco, cioe' possiede la barra
-static int mascot_where(void) {
-    if (mascot_host < 0 || mascot_host >= MAX_WINDOWS || !windows[mascot_host].active)
-        return 1;
-    if (windows[mascot_host].is_minimized) return 0;
-    if (windows[mascot_host].is_maximized)
-        return (mascot_host == global_active_win && panel_tray_active(mascot_host)) ? 3 : 0;
-    if (window_has_tray(mascot_host)) return 2;
-    return 1;
-}
-
-// Posizione attuale, ovunque si trovi. Da invisibile e' fuori schermo, cosi'
-// il test di presa non puo' scattare su un vassoio che sembra vuoto.
-static void mascot_pos(int* x, int* y) {
-    int where = mascot_where();
-    if (where == 2) {
-        *x = mascot_seat_x(&windows[mascot_host]);
-        *y = mascot_seat_y(&windows[mascot_host]);
-    } else if (where == 3) {
-        *x = panel_tray_cx() - MASCOT_W / 2;
-        *y = PANEL_MASCOT_Y;
-    } else if (where == 1) {
-        *x = mascot_home_x;
-        *y = mascot_home_y;
-    } else {
-        *x = -1000;
-        *y = -1000;
-    }
-}
-
-// Il punto e' sopra la mascotte? Nella barra superiore conta solo la testa
-// che si vede: il corpo e' sprofondato nel vassoio, e cliccando li' sotto si
-// deve colpire la finestra, non lei.
-static int mascot_hit(int mx, int my) {
-    int x, y;
-    mascot_pos(&x, &y);
-    int bottom = (mascot_where() == 3) ? PANEL_TRAY_BASE : y + MASCOT_H;
-    return mx >= x && mx < x + MASCOT_W && my >= y && my < bottom;
-}
-
-int window_order[MAX_WINDOWS]; 
-int global_active_win = -1; // Traccia chi ha il focus (colore blu e tastiera)
-int dragged_window = -1;
-int resizing_window = -1; // Ricorda chi stiamo ridimensionando
-// Ridimensionamento a cornice: durante il trascinamento la finestra resta della
-// sua misura, e questa e' la misura proposta, che si applica al rilascio
-int resize_frame_w = 0, resize_frame_h = 0;
-int scrolling_window = -1; // Scrollbar trascinata
-int drag_offset_x = 0;
-int drag_offset_y = 0;
-int scroll_drag_offset_y = 0; // Offset del click sulla scrollbar
-int scroll_start_val = 0;     // Valore dello scroll al momento del click
-
-// VARIABILI PER LA LOGICA DEI BOTTONI
-int pressed_window_id = -1; // Finestra di cui stiamo premendo un bottone
-int pressed_window_btn = 0; // 0=Nessuno, 1=Chiudi, 2=Massimizza, 3=Minimizza
-int pressed_info_btn = 0;   // 1 = Stiamo tenendo premuto il tasto Info sulla Taskbar
-int active_tooltip_window = -1; // Quale finestra sta mostrando la nuvoletta gialla?
-
-// ==========================================
-// VARIABILI PER LE TEXTBOX E IL FOCUS
-// ==========================================
-int focused_window_id = -1;   // Quale finestra ha il Focus della tastiera?
-int focused_element_idx = -1; // Quale Textbox in quella finestra stiamo scrivendo?
-int focused_cursor_pos = 0;   // Ricorda in che punto esatto della frase ci troviamo
-int blink_counter = 0;        // Contatore per far lampeggiare il cursore '|'
 
 // ==========================================
 // MULTITASKING E SCHEDULER (PREPARAZIONE)
 // ==========================================
 
-#define MAX_PROCESSES 16
+
+// Stack del kernel di ogni processo: ci girano le syscall e gli interrupt che
+// le interrompono. 4 KB non bastavano: la syscall 4 (ext2_write_file ->
+// ext2_resolve_path) arriva da sola a circa 5,3 KB.
+#define PROC_STACK_SIZE 8192
+
+// Spazio di memoria di ogni app: parte da USER_BASE e occupa USER_PDES voci
+// della page directory, da 4 MB l'una. Le tabelle delle pagine si creano solo
+// quando servono (al caricamento o al primo page fault in quella zona), quindi
+// un'app piccola continua a costare una sola tabella. Con una sola voce
+// (4 MB) il desktop non ci starebbe: solo il backbuffer 1024x768 fa 3 MB.
+// Since 29-11-2026 (step 3 of removing the fixed limits) the space's size
+// is decided at boot (user_layout_init): from USER_BASE up to the first
+// address a device uses (the screen, the PCI cards' memory), at most 3 GB
+// (USER_PDES_MAX entries). In QEMU that is 2 GB per app; it was 128 MB.
+#define USER_BASE   0x40000000
+#define USER_PDES_MAX 512                       // up to 0xC0000000
+static int user_pdes = 32;                      // the entries in use (user_layout_init)
+#define USER_PDES   user_pdes
+#define USER_SIZE   (USER_PDES * 0x400000U)
+#define USER_PDE0   (USER_BASE >> 22)           // prima voce: 256
+
+// Mappa dello spazio di un'app (the addresses follow its size; the library
+// asks for them with syscall 84):
+//   USER_BASE        codice e variabili statiche, poi l'heap di malloc
+//   USER_DEV_BASE    finestra dei dispositivi: qui si mappa il
+//                    framebuffer per l'app che prende lo schermo; its last
+//                    page (USER_ARGS) holds the command line
+//   USER_STACK_LOW   the stack, going down from USER_STACK_TOP
+//   USER_SURF_BASE   the surfaces' zone, to the end of the space (a quarter
+//                    of it, at least 64 MB): each surface has a place of its
+//                    own size there (see SUPERFICI CONDIVISE), the same
+//                    address in the app that draws it and in the desktop
+// With the old 128 MB space these are the old addresses.
+static uint32_t user_dev_base  = 0x43000000;
+static uint32_t user_stack_low = 0x43F00000;
+static uint32_t user_surf_base = 0x44000000;
+#define USER_DEV_BASE  user_dev_base
+#define USER_STACK_LOW user_stack_low
+#define USER_STACK_TOP user_surf_base
+#define USER_SURF_BASE user_surf_base
+// Bit 9 delle voci delle tabelle, libero per il sistema operativo: la pagina
+// e' di un dispositivo e non va restituita all'allocatore quando l'app esce
+#define PTE_DEVICE     0x200
+
+// The signals' numbers, the same as Linux's (antem_libc/signal.h)
+#define SIGHUP   1
+#define SIGINT   2
+#define SIGQUIT  3
+#define SIGKILL  9
+#define SIGSEGV  11
+#define SIGPIPE  13
+#define SIGTERM  15
+#define SIGCHLD  17
+#define SIGCONT  18
+#define SIGSTOP  19
+#define SIGTSTP  20
+#define SIGTTIN  21
+#define SIGTTOU  22
+#define SIGWINCH 28
+#define WAIT_STOPPED 0x10000     // waitpid's status: stopped, by the signal in the low bits
+static int send_signal(int pid, int sig);
+static uint32_t signals_ready(int pid);
+
+// What a process left on its kernel stack when it entered the kernel from
+// ring 3 (a syscall or the timer): the segments, pushal's registers, and
+// what the CPU itself pushed. Changing it changes how the process goes back
+// to user mode: signals (see SIGNALS) start a handler this way.
+typedef struct {
+    uint32_t gs, fs, es, ds;
+    uint32_t edi, esi, ebp, esp_unused, ebx, edx, ecx, eax;
+    uint32_t eip, cs, eflags, uesp, ss;
+} regs_t;
+static int signals_deliver(int pid, regs_t* r);
+static void sys_sigreturn(regs_t* r);
+
+typedef struct {
+    int from;          // lo scrive il kernel: il pid del mittente
+    int type;          // lo sceglie chi manda
+    uint32_t data[6];
+} msg_t;
+#define MAILBOX_SIZE 32
 
 typedef struct {
     int active;             // 1 se il processo è vivo
     uint32_t esp;           // L'indirizzo esatto a cui era arrivato
     uint32_t stack_base;    // La memoria RAM privata (stack)
-    uint32_t* page_table;   // La Page Table privata dell'App
-    int linked_window;      // La finestra grafica a cui è ancorato
-    int parent_window;      // La finestra "madre" che l'ha lanciato
+    uint32_t* page_tables[USER_PDES_MAX]; // Tabelle delle pagine dell'app (0 = non ancora creata)
 
     int waiting_for_input;
+    uint32_t wake_tick;     // se non e' 0: battito a cui risvegliarsi da solo (syscall 26)
     char* input_buffer;
     int input_max;
     int input_idx;
 
     int is_critical_io;
+
+    // --- FLUSSI E PROCESSI (vedi "FLUSSI, TUBI E PROCESSI") ---
+    int* fds;               // descriptors: 0 input, 1 output, 2 errors; 0 = closed
+    int nfds;               // how many it has room for (they grow: fd_alloc)
+    char cwd[128];          // cartella corrente, ereditata da chi lancia
+    int parent_pid;         // chi l'ha lanciato con spawn (0 = nessuno)
+    int exit_code;          // il valore passato a exit, per wait
+    int zombie;             // finito, aspetta che il padre lo raccolga con wait
+    int wait_pipe;          // tubo su cui dorme (read/write), -1 nessuno
+    int watch_pipe;         // tubo che lo sveglia anche se aspetta altro (fd_poll), -1 nessuno
+    int wait_child;         // figlio che aspetta (wait)
+    char name[24];          // nome del programma (per ps), dal file da cui parte
+    // Sessions and process groups, as on Linux. A terminal starts a session
+    // (setsid): what it runs belongs to it, and when the terminal goes the
+    // whole session goes (close_app, the "hangup"). The shell puts each
+    // command line in a group of its own (setpgid) and tells the session
+    // which group is in the foreground (tcsetpgrp): Ctrl+C and Ctrl+Z in
+    // the terminal signal that group (session_signal). 0 = none.
+    int session, pgroup;
+    int fg_group;           // for a session leader: the foreground group
+    // Signals (see SIGNALS)
+    uint32_t sig_pending, sig_blocked;
+    uint32_t sig_handler[32];   // 0 the default action, 1 ignored, else the handler's address
+    uint32_t sig_tramp;         // the library's code that calls sigreturn
+    int stopped, stop_pending, stop_seen, stop_sig;
+    int wait_intr;              // sleeping in a wait a signal may cut short
+    regs_t* frame;              // its registers while it is inside a syscall
+    uint32_t cpu_ticks;         // timer ticks it was running when the timer came (top, ps)
+    int on_cpu;                 // the processor running it, plus 1 (0 = none)
+    // Kept with the process since the table has no fixed size (29-11-2026):
+    uint8_t fpu[108];           // its FPU state (fnsave / frstor at every switch)
+    msg_t mailbox[MAILBOX_SIZE];    // its messages (see SCHERMO, EVENTI E MESSAGGI)
+    uint32_t mb_head, mb_tail;
+    int display_prev;           // who had the screen before it took it
+    uint32_t stack_free;        // its old kernel stack, still to free (close_app)
+    int robot_ok;               // a robot stands on its tray: it may ask the AI (syscall 85)
+    // Being made (06-12-2026): spawn_edxi marks it, and no processor runs it
+    // until its maker has given it its arguments, descriptors and folder
+    // (spawn_ready). Before, a timer tick right after create_process could
+    // run the console half made: its first instructions faulted, or the
+    // kernel did (a GPF at the page fault's iret), and the machine stayed
+    // at "Preparing the desktop..." (often in UTM, slower; sometimes in QEMU)
+    int starting;
 } process_t;
 
-process_t process_table[MAX_PROCESSES];
-int current_pid = 0;   // 0 = Il Kernel (Desktop), 1+ = Le Applicazioni
+// THE PROCESSES' TABLE (29-11-2026): no fixed number of processes. A pid is
+// an index into procs[], a table of pointers to process_t; there are proc_n
+// slots, every one of them allocated (a loop over 0 .. proc_n - 1 may read
+// any). When every slot is busy, proc_grow adds one (kmalloc), doubling the
+// table of pointers when it is full. A slot is never freed, only reused:
+// so a pointer to a process stays valid, and the old table of pointers is
+// kept (another processor may have read it). The first PROC_FIRST slots
+// are static, so the kernel has them before its heap.
+// Each processor's idle loop has a slot of its own, out of the table, at
+// PID_IDLE + its number: higher than any process, so "pid < proc_n" is
+// still "a process", as "pid < MAX_PROCESSES" was.
+#define CPU_MAX 16
+#define PROC_FIRST 16
+#define PID_IDLE   0x40000000
+#define FD_FIRST   16           // descriptors a process starts with (they grow)
+static int proc_boot_fds[PROC_FIRST][FD_FIRST];
+static process_t proc_boot[PROC_FIRST] = {
+    { .fds = proc_boot_fds[0], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[1], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[2], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[3], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[4], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[5], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[6], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[7], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[8], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[9], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[10], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[11], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[12], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[13], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[14], .nfds = FD_FIRST },
+    { .fds = proc_boot_fds[15], .nfds = FD_FIRST }
+};
+static process_t* proc_first[PROC_FIRST] = { &proc_boot[0], &proc_boot[1], &proc_boot[2], &proc_boot[3], &proc_boot[4], &proc_boot[5], &proc_boot[6], &proc_boot[7], &proc_boot[8], &proc_boot[9], &proc_boot[10], &proc_boot[11], &proc_boot[12], &proc_boot[13], &proc_boot[14], &proc_boot[15] };
+static process_t** procs = proc_first;
+static int proc_n = PROC_FIRST, proc_cap = PROC_FIRST;
+static process_t idle_procs[CPU_MAX];
+static inline process_t* PT(int pid) {
+    return pid >= PID_IDLE ? &idle_procs[pid - PID_IDLE] : procs[pid];
+}
+#define PROC(pid) (*PT(pid))
+int current_pid = 0;   // 0 = Il Kernel, 1+ = Le Applicazioni
 
+// Lo spazio di quale processo e' montato in questo momento (0 = nessuno).
+// Di solito coincide con current_pid, ma il kernel a volte monta per un
+// momento la memoria di un'altra app per leggerla o scriverci.
+int user_space_pid = 0;
+static void user_space_mount(int pid);
 
+// ============================================================================
+// PROCESSORS (SMP, 25-11-2026). Every processor runs apps; the kernel, which
+// was written for one processor, is entered by one processor at a time: a
+// single lock (the "big kernel lock", as Linux 2.0 did in 1996). The rule:
+//   - ring 0 code holds the lock: whoever comes into the kernel (a syscall,
+//     an interrupt, a page fault) takes it first (k_take), spinning if
+//     another processor has it;
+//   - it is let go (k_drop) on the way back to an app (ring 3), and while a
+//     processor sleeps in hlt with nothing to do (the kernel's main loop,
+//     the idle loops of the other processors);
+//   - a switch to another process inside the kernel keeps it: the lock
+//     belongs to the processor, not to the process.
+// So apps run in parallel, and the kernel's code and data never see two
+// processors at once: current_pid, user_space_pid, the page directory being
+// written and the TSS are globals that k_take loads with the values of the
+// processor that takes the lock, and k_drop saves back.
+// Each processor has its own page directory (the kernel's part the same,
+// the apps' zone its own: two processors run two apps) and its own TSS.
+// The processors other than the first run the apps only: the PIC's
+// interrupts, the kernel's main loop (pid 0) and its drivers stay on the
+// first. When nothing can run, they sleep in their idle loop (a process
+// slot of their own, at PID_IDLE + their number).
+// IPIs: IPI_VECTOR asks a processor to flush its TLB (a page of an app's
+// memory went away) and, with kick, to leave the process it runs (it was
+// closed); WAKE comes with the same vector to an idle one: work is there.
+// ============================================================================
+#define IPI_VECTOR      0xF0
+#define AP_TIMER_VECTOR 0xF1
+int  smp_index(void);
+void smp_eoi(void);
+void smp_ipi(int i, uint8_t vector);
+void smp_timer_start(uint8_t vector);
+void smp_halt_others(void);
+uint64_t smp_tsc(void);
+uint32_t smp_tsc_kc_tick(void);
+extern volatile int system_halting;
 
-// --- MOTORE DI CONTEXT SWITCHING E DIROTTAMENTO I/O ---
-int get_active_term() {
-    // Se a parlare è un'App, usa la sua finestra nativa...
-    if (current_pid > 0) {
-        int linked = process_table[current_pid].linked_window;
-        
-        // ...MA se è un'App GUI e ha un Terminale Genitore, dirotta l'I/O al genitore!
-        if (windows[linked].type == WIN_TYPE_APP_GUI && process_table[current_pid].parent_window != -1) {
-            return process_table[current_pid].parent_window;
-        }
-        
-        return linked;
+typedef struct {
+    int online;
+    int pid;                    // the process it runs (saved by k_drop)
+    int space_pid;              // whose apps' zone its directory holds
+    uint32_t* pd;               // its page directory
+    void* tss;                  // its TSS
+    volatile int has_lock;
+    volatile int flush;         // a TLB flush is asked (IPI_VECTOR)
+    volatile int kick;          // its process was closed: switch away
+    volatile int halted;        // asleep with nothing to do: wake it for work
+    int last;                   // where its round robin got to
+    uint32_t idle_ticks;        // timer ticks that found it idle
+    uint32_t ticks;             // all its timer ticks (its APIC timer is only about 100 Hz)
+    uint32_t wait_kc;           // time spent waiting for the kernel lock, in 1024 cycles
+} cpu_t;
+
+static cpu_t cpus_k[CPU_MAX] = { [0] = { .online = 1, .has_lock = 1, .pd = page_directory } };
+void* cur_tss = 0;                            // the TSS of the processor holding the lock
+static int cpus_up = 1;                       // processors running (1 until smp_init)
+static volatile int klock = 1;                // the big kernel lock: the BSP holds it at boot
+static volatile int klock_wanted = 0;         // processors spinning in k_take for it (kernel_share_lock)
+static int this_cpu = 0;                      // the processor holding the lock
+uint32_t* cur_pd = page_directory;            // the directory user_space_mount writes
+static uint32_t ap_pd[CPU_MAX][1024] __attribute__((aligned(4096)));
+
+static int process_dead(int pid) { return pid > 0 && pid < proc_n && !PROC(pid).active; }
+
+// Takes the lock for the calling processor (if it does not have it), and
+// loads the globals with its values. While spinning, a TLB flush asked by
+// the holder is done here: the holder may be waiting for it.
+// Always with interrupts off: an interrupt during the spin would take the
+// lock in its handler and come back holding it, and the spin it
+// interrupted would then wait for itself forever.
+static void k_take(void) {
+    int me = smp_index();
+    cpu_t* c = &cpus_k[me];
+    if (c->has_lock) return;
+    if (__sync_lock_test_and_set(&klock, 1)) {
+        // Taken: how long this waits is measured (top shows it)
+        uint64_t t0 = smp_tsc();
+        __sync_fetch_and_add(&klock_wanted, 1);
+        do {
+            while (klock) {
+                if (c->flush) { asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax"); c->flush = 0; }
+                asm volatile("pause");
+            }
+        } while (__sync_lock_test_and_set(&klock, 1));
+        __sync_fetch_and_sub(&klock_wanted, 1);
+        c->wait_kc += (uint32_t)((smp_tsc() - t0) >> 10);
     }
-
-    // Se è il Kernel, usa la finestra correntemente in cima
-    for(int i=0; i<MAX_WINDOWS; i++) {
-        int w = window_order[i];
-        if(windows[w].active && windows[w].type == WIN_TYPE_TERMINAL) return w;
-    }
-    return 0;
+    c->has_lock = 1;
+    this_cpu = me;
+    current_pid = c->pid;
+    user_space_pid = c->space_pid;
+    cur_pd = c->pd;
+    cur_tss = c->tss;
 }
 
-// Qualsiasi riga di codice sotto questo punto che usa le parole
-// "term_buffer" o "term_len", verrà automaticamente dirottata dal compilatore 
-// sulla RAM privata della finestra attiva. Nessun refactoring necessario.
-#define term_history (windows[get_active_term()].t_history)
-#define term_buffer  (windows[get_active_term()].t_buffer)
-#define term_len     (windows[get_active_term()].t_len)
-#define term_cursor  (windows[get_active_term()].t_cursor)
-#define term_scroll  (windows[get_active_term()].t_scroll)
+static void cpus_wake_idle(void);
 
+// Lets the lock go (interrupts must be off: an interrupt between this and
+// the return to the app would take it again and keep it)
+static void k_drop(void) {
+    cpu_t* c = &cpus_k[smp_index()];         // only the caller's own lock
+    if (!c->has_lock) return;
+    if (cpus_up > 1) cpus_wake_idle();
+    c->pid = current_pid;
+    c->space_pid = user_space_pid;
+    c->has_lock = 0;
+    __sync_lock_release(&klock);
+}
 
-// Questa funzione ora si limita a salvare la stringa GREZZA nello storico.
-// L'impaginazione dinamica la farà il motore grafico in tempo reale!
-void print_term(const char* msg) {
-    if (msg[0] == '\0') msg = " ";
-    int w = get_active_term();
-    int head = windows[w].t_head;
+// Chi ha lo schermo: 0 = nessuno (l'avvio, il kernel); altrimenti l'app che
+// l'ha preso con la syscall 28 (vedi "SCHERMO, EVENTI E MESSAGGI")
+int display_owner_pid = 0;
+// 1 se chi ha lo schermo e' un desktop, 0 se e' la console. Dalla console lo
+// schermo si puo' prendere (il comando desktop, come startx): chi lo prende
+// si ricorda in display_prev da chi l'aveva, e quando esce glielo rida'.
+int display_is_desktop = 0;
 
-    // 1. Scriviamo nella riga puntata da head (Niente più cicli di spostamento memorie!)
-    int c = 0;
-    while (msg[c] != '\0' && c < TERM_COLS - 1) {
-        if (msg[c] != '\n') windows[w].t_history[head][c] = msg[c]; 
-        else windows[w].t_history[head][c] = ' '; 
-        c++;
+// IL REGISTRO DEL KERNEL: i messaggi del kernel (avvio, driver, app chiuse
+// per un errore) restano in un anello di righe, come il dmesg di Linux; il
+// comando dmesg li legge (syscall 62). print_term e' il nome di sempre: lo
+// usano anche i driver, attraverso la tabella dell'API.
+#define KLOG_RIGHE 200
+#define KLOG_COL   100
+static char klog[KLOG_RIGHE][KLOG_COL];
+static int  klog_testa = 0, klog_quante = 0;
+
+// Cattura dell'uscita (comandi eseguiti per il terminale, vedi kcmd): se
+// e' accesa, print_term scrive qui invece che nel registro
+static int  kcmd_capture = 0;
+static char kcmd_out[4096];
+static int  kcmd_len = 0;
+
+// THE SERIAL LOG (06-12-2026): every line of the kernel's log goes out of
+// the first serial port too (COM1, 0x3F8, 115200 8N1), so a machine whose
+// screen and keyboard are of no help (a virtual machine stuck at "Preparing
+// the desktop", USB-only input) can still tell what it did: in UTM or QEMU
+// a serial device shows it. serial_init finds the port by its scratch
+// register; without one nothing is written. A line waits at most a few
+// thousand polls per character, so a missing or stuck port cannot hang it.
+static int serial_ok = 0;
+static void serial_init(void) {
+    outb(0x3F8 + 7, 0x5A);                      // the scratch register keeps what is written
+    if (inb(0x3F8 + 7) != 0x5A) return;
+    outb(0x3F8 + 1, 0x00);                      // no interrupts
+    outb(0x3F8 + 3, 0x80);                      // divisor latch
+    outb(0x3F8 + 0, 0x01);                      // 115200 baud
+    outb(0x3F8 + 1, 0x00);
+    outb(0x3F8 + 3, 0x03);                      // 8 bits, no parity, one stop bit
+    outb(0x3F8 + 2, 0xC7);                      // FIFO on, cleared
+    outb(0x3F8 + 4, 0x03);                      // DTR, RTS
+    serial_ok = 1;
+}
+static void serial_putc(char c) {
+    for (int i = 0; i < 20000 && !(inb(0x3F8 + 5) & 0x20); i++) ;
+    outb(0x3F8, (uint8_t)c);
+}
+static void serial_line(const char* msg) {
+    if (!serial_ok) return;
+    for (int i = 0; msg[i]; i++) {
+        if (msg[i] == '\n') serial_putc('\r');
+        serial_putc(msg[i]);
     }
-    windows[w].t_history[head][c] = '\0';
+    serial_putc('\r'); serial_putc('\n');
+}
 
-    // 2. Avanziamo l'indice in modo circolare
-    head++;
-    if (head >= TERM_MAX_ROWS) head = 0;
-    windows[w].t_head = head;
-
-    // 3. Puliamo la nuova riga (che ora è la più vecchia)
-    windows[w].t_history[head][0] = '\0';
-    windows[w].t_scroll = 0;
+void print_term(const char* msg) {
+    serial_line(msg);
+    if (kcmd_capture) {
+        for (int i = 0; msg[i] && kcmd_len < (int)sizeof(kcmd_out) - 2; i++) kcmd_out[kcmd_len++] = msg[i];
+        kcmd_out[kcmd_len++] = '\n';
+        kcmd_out[kcmd_len] = '\0';
+        return;
+    }
+    // Il registro: le righe piu' vecchie lasciano il posto alle nuove
+    char* r = klog[(klog_testa + klog_quante) % KLOG_RIGHE];
+    if (klog_quante < KLOG_RIGHE) klog_quante++;
+    else klog_testa = (klog_testa + 1) % KLOG_RIGHE;
+    int c = 0;
+    while (msg[c] && c < KLOG_COL - 1) { r[c] = (msg[c] == '\n') ? ' ' : msg[c]; c++; }
+    r[c] = '\0';
 }
 
 // Funzione per convertire un numero in una stringa di testo
@@ -628,15 +669,6 @@ uint32_t hex_to_uint32(const char* hex_str) {
 }
 
 
-char scancode_to_ascii[128] = {
-    0,  27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
-  '\t', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n',
-    0,  'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
-    0, '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0,
-    '*', 0, ' ', 0
-};
-
-
 // ==========================================
 // THEME LOADER (JSON Parser)
 // ==========================================
@@ -667,7 +699,6 @@ uint32_t json_get_color(const char* json_data, const char* key) {
     }
     return 0; // Chiave non trovata
 }
-
 
 
 // Carica un file tema dal disco e lo applica istantaneamente
@@ -719,191 +750,214 @@ int load_theme(const char* filepath) {
     kfree(json_buf); // Pulizia
     
     // 5. Forza il Kernel a ridipingere l'intero schermo all'istante
-    refresh_requested = 1; 
     return 1;
 }
 
-// ==========================================
-// FILE SYSTEM EXT2 (Le Fondamenta)
-// ==========================================
-// __attribute__((packed)): dice al compilatore C 
-// di non aggiungere byte vuoti di "spaziatura" nella struttura!
-typedef struct {
-    uint32_t s_inodes_count;      // Numero totale di Inode (quanti file e cartelle max)
-    uint32_t s_blocks_count;      // Numero totale di blocchi
-    uint32_t s_r_blocks_count;
-    uint32_t s_free_blocks_count; // Blocchi ancora liberi
-    uint32_t s_free_inodes_count; // Inode ancora liberi
-    uint32_t s_first_data_block;
-    uint32_t s_log_block_size;
-    uint32_t s_log_frag_size;
-    uint32_t s_blocks_per_group;
-    uint32_t s_frags_per_group;
-    uint32_t s_inodes_per_group;
-    uint32_t s_mtime;
-    uint32_t s_wtime;
-    uint16_t s_mnt_count;
-    uint16_t s_max_mnt_count;
-    uint16_t s_magic;             // Deve essere 0xEF53
-} __attribute__((packed)) ext2_superblock_t;
-
-// Il Descrittore del Gruppo (ci dice dove sono le tabelle)
-typedef struct {
-    uint32_t bg_block_bitmap;
-    uint32_t bg_inode_bitmap;
-    uint32_t bg_inode_table;      // Il blocco in cui iniziano gli Inode.
-    uint16_t bg_free_blocks_count;
-    uint16_t bg_free_inodes_count;
-    uint16_t bg_used_dirs_count;
-    uint16_t bg_pad;
-    uint32_t bg_reserved[3];
-} __attribute__((packed)) ext2_bg_desc_t;
-
-// L'Inode (La carta d'identità di un file o cartella)
-typedef struct {
-    uint16_t i_mode;        // Ci dice se è un file (0x8000) o una cartella (0x4000)
-    uint16_t i_uid;
-    uint32_t i_size;
-    uint32_t i_atime;
-    uint32_t i_ctime;
-    uint32_t i_mtime;
-    uint32_t i_dtime;
-    uint16_t i_gid;
-    uint16_t i_links_count;
-    uint32_t i_blocks;
-    uint32_t i_flags;
-    uint32_t i_osd1;
-    uint32_t i_block[15];         // L'array che contiene gli indirizzi dei dati.
-} __attribute__((packed)) ext2_inode_t;
-
-// La Directory Entry (Un singolo file dentro una cartella)
-typedef struct {
-    uint32_t inode;
-    uint16_t rec_len;             // Quanto è lunga l'intera entry (per saltare alla prossima)
-    uint8_t  name_len;            // Quanto è lungo il nome del file
-    uint8_t  file_type;
-    // Il nome del file inizia qui, ma ha lunghezza variabile
-} __attribute__((packed)) ext2_dir_entry_t;
+// The ext2 structures and the driver are in ext2.h / ext2.c
 
 
+// Lo schermo. Se il caricatore (GRUB) ha gia' acceso una modalita' grafica,
+// la sua descrizione e' nelle informazioni multiboot (bit 12 dei flag):
+// indirizzo, passo fra le righe, misura e bit per pixel. E' cosi' su un PC
+// vero, dove la scheda e' quella che e' (sull'Eee PC una Intel GMA). Si usa
+// solo se e' grafica RGB a 32 bit (il resto del sistema disegna a 32 bit),
+// at any size up to SCREEN_MAX (since 29-11-2026: before, at most
+// 1024 x 768; the kernel's buffers are made at the screen's size,
+// screen_buffers).
+// Altrimenti, come con -kernel in QEMU (che il video non lo accende), si usa
+// la scheda Bochs di QEMU con le sue porte, a 1024 x 768.
+static int video_da_grub = 0;      // per il registro del kernel
+#define SCREEN_MAX 4096            // the largest width or height accepted
+static void boot_schermo(int* w, int* h);   // l'opzione "screen=WxH", piu' sotto
 
-void init_graphics() {
+void init_graphics(uint32_t magic, uint32_t mbi) {
+    if (magic == 0x2BADB002 && mbi && (*(uint32_t*)mbi & (1u << 12))) {
+        uint32_t addr_lo = *(uint32_t*)(mbi + 88);
+        uint32_t addr_hi = *(uint32_t*)(mbi + 92);
+        uint32_t pitch   = *(uint32_t*)(mbi + 96);
+        uint32_t w       = *(uint32_t*)(mbi + 100);
+        uint32_t h       = *(uint32_t*)(mbi + 104);
+        uint8_t  bpp     = *(uint8_t*)(mbi + 108);
+        uint8_t  tipo    = *(uint8_t*)(mbi + 109);
+        // Sopra i 4 GB non ci arriviamo (the apps' zone stops below the
+        // screen: user_layout_init)
+        int fuori = addr_hi != 0;
+        if (tipo == 1 && bpp == 32 && !fuori && w >= 640 && w <= SCREEN_MAX && h >= 480 && h <= SCREEN_MAX &&
+            pitch >= w * 4 && (pitch % 4) == 0) {
+            fb = (uint32_t*)addr_lo;
+            fb_width = (int)w;
+            fb_height = (int)h;
+            fb_pitch = (int)(pitch / 4);
+            video_da_grub = 1;
+            return;
+        }
+    }
+    // La misura si puo' scegliere all'avvio con "screen=WxH" (in QEMU,
+    // -append): serve a provare lo schermo dell'Eee PC, 1024 x 600, che il
+    // BIOS video di QEMU non offre a GRUB
+    int w = 1024, h = 768;
+    boot_schermo(&w, &h);
+    fb_width = w;
+    fb_height = h;
+    fb_pitch = 0;
     uint16_t BGA_INDEX = 0x01CE, BGA_DATA  = 0x01CF;
     outw(BGA_INDEX, 4); outw(BGA_DATA, 0);       
-    outw(BGA_INDEX, 1); outw(BGA_DATA, 1024);    
-    outw(BGA_INDEX, 2); outw(BGA_DATA, 768);     
+    outw(BGA_INDEX, 1); outw(BGA_DATA, (uint16_t)w);
+    outw(BGA_INDEX, 2); outw(BGA_DATA, (uint16_t)h);
     outw(BGA_INDEX, 3); outw(BGA_DATA, 32);      
     outw(BGA_INDEX, 4); outw(BGA_DATA, 0x41);    
 }
 
 
-// ----------------------------------------------------------------------------
-// Posizione dei tre pulsanti di finestra. Quando la finestra e' massimizzata la
-// sua barra del titolo scorre sotto il pannello dei menu, e i comandi migrano
-// in alto a destra nel pannello stesso.
-// Disegno, hover e click leggono tutti da qui: sono cinque punti nel codice, e
-// se divergessero i pulsanti si disegnerebbero dove non si possono premere.
-// ----------------------------------------------------------------------------
-static void window_btns(window_t* win, int* close_x, int* max_x, int* min_x, int* btn_y) {
-    if (win->is_maximized) {
-        *close_x = fb_width - 30;
-        *btn_y   = (PANEL_BAR_H - 20) / 2;
-    } else {
-        *close_x = win->x + win->w - 29;
-        *btn_y   = win->y + 6;
-    }
-    *max_x = *close_x - 27;
-    *min_x = *close_x - 54;
-}
-
-// Finché non cambia, la scena è identica: basta spostare la freccia.
-int compute_hover_sig() {
-    int sig = 1;
-
-    // A. Pulsanti della barra del titolo (solo finestra in primo piano)
-    int top = global_active_win;
-    if (top >= 0 && top < MAX_WINDOWS && windows[top].active && !windows[top].is_minimized) {
-        int btn_x, max_x, min_x, btn_y;
-        window_btns(&windows[top], &btn_x, &max_x, &min_x, &btn_y);
-        int on = (mouse_x >= min_x && mouse_x <= btn_x + 23 &&
-                  mouse_y >= btn_y && mouse_y <= btn_y + 19);
-        sig = sig * 31 + (on ? 2 : 1);
-    }
-
-    // B. Voci evidenziate nei menu aperti
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        if (!windows[i].active || windows[i].is_minimized) continue;
-        if (windows[i].type != WIN_TYPE_START_MENU &&
-            windows[i].type != WIN_TYPE_APP_MENU) continue;
-
-        int band = 0;
-        if (mouse_x >= windows[i].x && mouse_x < windows[i].x + windows[i].w &&
-            mouse_y >= windows[i].y && mouse_y < windows[i].y + windows[i].h) {
-            band = 1 + (mouse_y - windows[i].y) / 4;
-        }
-        sig = sig * 131 + (i + 1) * 512 + band;
-    }
-
-    return sig;
-}
-
-// Il movimento del mouse cambia davvero la scena, o basta spostare la freccia?
-int last_hover_sig = 0;
-
 // ========================================================
 // MOTORE BMP INTEGRATO NEL KERNEL (Per Bootscreen)
 // ========================================================
 
+// ============================================================================
+// THE BOOT SCREEN (29-11-2026): white, the system's logo in the middle, the
+// copyright at the top right, the steps at the bottom. The logo is the
+// dock's Main button's own SVG (since 04-12-2026: the small one, about 45
+// large tiles; the full one if it is missing), drawn by the apps'
+// own renderer compiled into the kernel (svg_k.o and svg_kernel.c): read
+// once the disk is mounted, drawn about 30% of the screen's height, on a
+// stack of its own (the boot stack is 16 KB), with an arena lent from the
+// heap for its memory: one arena for both drawings (the probe and the real
+// one), since svg.c keeps its work buffers in static variables between
+// drawings. Before the disk the screen is white with the text.
+// ============================================================================
+int svg_render(const char* text, unsigned int* pixels, int w, int h);
+void svgk_arena(void* p, unsigned int n);
+#define BOOT_LOGO_PATH  "/system/icons/third-millennium-logo-small.svg"
+#define BOOT_LOGO_FULL  "/system/icons/third-millennium-logo.svg"
+#define BOOT_LOGO_STACK (256 * 1024)
+#define BOOT_LOGO_ARENA (32u * 1024 * 1024)
+
+// The drawing's request, for the call on the other stack
+static const char* svgk_text;
+static uint32_t* svgk_px;
+static int svgk_n, svgk_ok;
+// The renderer counts on the x87 as the apps get it (fninit: 64-bit
+// precision, exceptions masked); the kernel's own was never set, and a
+// processor can come up at 24-bit precision (stray lines in the logo)
+static void svgk_draw(void) {
+    asm volatile("fninit");
+    svgk_ok = svg_render(svgk_text, (unsigned int*)svgk_px, svgk_n, svgk_n);
+}
+
+// fn on the stack whose top is top (it may be called with interrupts on:
+// an interrupt just goes on that stack)
+static void run_on_stack(void (*fn)(void), void* top) {
+    asm volatile("mov %%esp, %%ebx\n\t"
+                 "mov %0, %%esp\n\t"
+                 "call *%1\n\t"
+                 "mov %%ebx, %%esp"
+                 : : "r"(top), "r"(fn) : "ebx", "eax", "ecx", "edx", "memory", "cc");
+}
+
+// The SVG text drawn in an n x n square: 1 if it worked
+static int svg_square(const char* text, uint32_t* px, int n, void* stack_top) {
+    svgk_text = text; svgk_px = px; svgk_n = n; svgk_ok = 0;
+    for (int i = 0; i < n * n; i++) px[i] = 0;
+    run_on_stack(svgk_draw, stack_top);
+    return svgk_ok;
+}
+
+// Where the shapes are in an n x n drawing (faint pixels, the shadow's far
+// end, do not count): 0 if there are none
+static int svg_box(const uint32_t* px, int n, int* x0, int* y0, int* x1, int* y1) {
+    *x0 = *y0 = n; *x1 = *y1 = -1;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            if ((px[y * n + x] >> 24) > 24) {
+                if (x < *x0) *x0 = x;
+                if (x > *x1) *x1 = x;
+                if (y < *y0) *y0 = y;
+                if (y > *y1) *y1 = y;
+            }
+    return *x1 >= *x0;
+}
+
 int load_bootscreen_logo() {
-    char path[] = "/system/media/bootscreen.bmp";
-    uint32_t file_size = 0;
-
-    ext2_read_file(path, 0, 0, &file_size);
-    if (file_size == 0) return 0;
-
-    bootscreen_logo_raw = (char*)kmalloc(file_size);
-    if (!bootscreen_logo_raw) return 0;
-
-    ext2_read_file(path, bootscreen_logo_raw, file_size, &file_size);
-
-    if (bootscreen_logo_raw[0] != 'B' || bootscreen_logo_raw[1] != 'M') {
-        kfree(bootscreen_logo_raw); bootscreen_logo_raw = 0; return 0;
+    if (bootscreen_logo_px) { kfree(bootscreen_logo_px); bootscreen_logo_px = 0; }
+    uint32_t size = 0;
+    const char* path = BOOT_LOGO_PATH;
+    if (!ext2_read_file(path, NULL, 0, &size) || size == 0) {
+        path = BOOT_LOGO_FULL;
+        if (!ext2_read_file(path, NULL, 0, &size) || size == 0) return 0;
     }
-
-    bootscreen_pixel_offset = *(uint32_t*)(bootscreen_logo_raw + 0x0A);
-    bootscreen_logo_w = *(uint32_t*)(bootscreen_logo_raw + 0x12);
-    bootscreen_logo_h = *(uint32_t*)(bootscreen_logo_raw + 0x16);
-    uint16_t bpp = *(uint16_t*)(bootscreen_logo_raw + 0x1C);
-
-    if (bpp != 24) {
-        kfree(bootscreen_logo_raw); bootscreen_logo_raw = 0; return 0;
+    char* text = (char*)kmalloc(size + 1);
+    void* stack = kmalloc(BOOT_LOGO_STACK);
+    void* arena = kmalloc(BOOT_LOGO_ARENA);
+    uint32_t* sq = 0;
+    int ok = 0;
+    if (!text || !stack || !arena) goto done;
+    ext2_read_file(path, text, size, &size);
+    text[size] = '\0';
+    void* top = (uint8_t*)stack + BOOT_LOGO_STACK;
+    // A small drawing first finds where the shapes are in the file's square,
+    // then the size that makes them about 30% of the screen's height
+    {
+        const int probe = 128;
+        sq = (uint32_t*)kmalloc(probe * probe * 4);
+        if (!sq) goto done;
+        svgk_arena(arena, BOOT_LOGO_ARENA);
+        int x0, y0, x1, y1;
+        if (!svg_square(text, sq, probe, top) || !svg_box(sq, probe, &x0, &y0, &x1, &y1)) goto done;
+        kfree(sq);
+        int want = fb_height * 30 / 100;
+        int n = probe * want / (y1 - y0 + 1);
+        if (n < 64) n = 64;
+        if (n > 2048) n = 2048;
+        sq = (uint32_t*)kmalloc((uint32_t)n * n * 4);
+        if (!sq) goto done;
+        // (the same arena, not emptied: svg.c keeps its work buffers in
+        // static variables from one drawing to the next)
+        if (!svg_square(text, sq, n, top) || !svg_box(sq, n, &x0, &y0, &x1, &y1)) goto done;
+        // its shadow goes a little beyond the shapes: a margin keeps it
+        int m = n / 40;
+        x0 = x0 > m ? x0 - m : 0; y0 = y0 > m ? y0 - m : 0;
+        x1 = x1 + m < n ? x1 + m : n - 1; y1 = y1 + m < n ? y1 + m : n - 1;
+        int w = x1 - x0 + 1, h = y1 - y0 + 1;
+        bootscreen_logo_px = (uint32_t*)kmalloc((uint32_t)w * h * 4);
+        if (!bootscreen_logo_px) goto done;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) bootscreen_logo_px[y * w + x] = sq[(y0 + y) * n + x0 + x];
+        bootscreen_logo_w = w;
+        bootscreen_logo_h = h;
+        ok = 1;
     }
-    return 1;
+done:
+    svgk_arena(0, 0);
+    if (sq) kfree(sq);
+    if (arena) kfree(arena);
+    if (stack) kfree(stack);
+    if (text) kfree(text);
+    return ok;
+}
+
+// The copyright, at the top right: the years of the system's making, written
+// out (the computer's clock may be wrong: one said 2002)
+static void bootscreen_copyright(void) {
+    const char* t = "\xA9 2026-2027 Alberto Sanfelice";
+    int w = get_prop_string_width(t);
+    draw_prop_string(t, fb_width - w - 24, 18, 0xFF5A5A5A);
 }
 
 void draw_bootscreen_background() {
-    draw_rect(0, 0, fb_width, fb_height, COLOR_SKY_BLUE);
-
-    if (!bootscreen_logo_raw) {
-        swap_buffers();
-        return;
+    draw_rect(0, 0, fb_width, fb_height, BOOT_BG);
+    if (bootscreen_logo_px) {
+        // in the middle, a little above (the steps are written below)
+        int cx = (fb_width - bootscreen_logo_w) / 2;
+        int cy = fb_height * 45 / 100 - bootscreen_logo_h / 2;
+        for (int y = 0; y < bootscreen_logo_h; y++)
+            for (int x = 0; x < bootscreen_logo_w; x++) {
+                uint32_t v = bootscreen_logo_px[y * bootscreen_logo_w + x];
+                int a = (int)(v >> 24);
+                if (a == 255) draw_pixel(cx + x, cy + y, v);
+                else if (a) blend_pixel(cx + x, cy + y, v | 0xFF000000u, a);
+            }
     }
-
-    int center_x = (fb_width - bootscreen_logo_w) / 2;
-    int center_y = (fb_height - bootscreen_logo_h) / 2;
-    int row_padded = (bootscreen_logo_w * 3 + 3) & (~3);
-
-    for (uint32_t y = 0; y < bootscreen_logo_h; y++) {
-        uint32_t bmp_y = (bootscreen_logo_h - 1) - y; 
-        for (uint32_t x = 0; x < bootscreen_logo_w; x++) {
-            uint32_t bmp_idx = bootscreen_pixel_offset + (bmp_y * row_padded) + (x * 3);
-            uint8_t b = bootscreen_logo_raw[bmp_idx];
-            uint8_t g = bootscreen_logo_raw[bmp_idx + 1];
-            uint8_t r = bootscreen_logo_raw[bmp_idx + 2];
-            uint32_t color = (r << 16) | (g << 8) | b;
-            draw_pixel(center_x + x, center_y + y, color);
-        }
-    }
+    bootscreen_copyright();
     swap_buffers(); // Manda l'immagine finita a schermo
 }
 
@@ -913,7 +967,7 @@ void bootscreen_status(const char* msg) {
     int area_w = fb_width - 100;
 
     
-    draw_rect(text_x, text_y - 5, area_w, 30, COLOR_SKY_BLUE);
+    draw_rect(text_x, text_y - 5, area_w, 30, BOOT_BG);
     
     draw_prop_string_bold(msg, text_x, text_y, 0xFF000000);
     swap_buffers(); 
@@ -932,13 +986,19 @@ uint32_t pci_read_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
     return inl(0xCFC);
 }
 
+void pci_write_dword(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t value) {
+    uint32_t address = (uint32_t)((bus << 16) | (slot << 11) | (func << 8) | (offset & 0xFC) | ((uint32_t)0x80000000));
+    outl(0xCF8, address);
+    outl(0xCFC, value);
+}
+
 uint16_t pci_read_word(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset) {
     uint32_t dword = pci_read_dword(bus, slot, func, offset);
     return (uint16_t)((dword >> ((offset & 2) * 8)) & 0xFFFF);
 }
 
 void pci_scan() {
-    print_term("Scansione Bus PCI in corso...");
+    print_term("Scanning the PCI bus...");
     int found = 0;
 
     for (uint16_t bus = 0; bus < 256; bus++) {
@@ -956,13 +1016,13 @@ void pci_scan() {
                 itoa_hex(device, d_str);
 
                 int idx = 0;
-                char* l1 = "Trovato -> Vendor: "; while(*l1) msg[idx++] = *l1++;
+                char* l1 = "Found -> Vendor: "; while(*l1) msg[idx++] = *l1++;
                 char* v = v_str; while(*v) msg[idx++] = *v++;
                 char* l2 = " Dev: "; while(*l2) msg[idx++] = *l2++;
                 char* d = d_str; while(*d) msg[idx++] = *d++;
                 
                 if (class_id == 0x04) {
-                    char* l3 = " [ SCHEDA AUDIO! ]"; while(*l3) msg[idx++] = *l3++;
+                    char* l3 = " [ AUDIO CARD! ]"; while(*l3) msg[idx++] = *l3++;
                 }
                 
                 msg[idx] = '\0';
@@ -972,7 +1032,106 @@ void pci_scan() {
         }
     }
     
-    if (found == 0) print_term("Nessuna periferica PCI trovata.");
+    if (found == 0) print_term("No PCI device found.");
+}
+
+// ==========================================
+// THE SCREEN'S SIZES (Settings > Screen, syscalls 63 and 64)
+// The kernel keeps the screen GRUB (or the BIOS) turned on: it works on any
+// computer, at one size. Other sizes come from a video driver, one per
+// family of cards as on Linux, in /system/drivers/video (drivers/video/ in
+// the repository): video_load_drivers runs them at boot, right after the
+// disk is mounted; the first one that knows the card registers itself
+// (register_video) and the others are freed. Without one, only the boot
+// size (Settings says the card is unknown).
+// (28-11-2026: before, the Intel GMA and QEMU code was here, in the kernel.)
+// ==========================================
+#define VIDEO_MAX_MODI VIDEO_SIZES          // 16 (driver_api.h; antem_libc/stdio.h the same)
+static int video_modi_w[VIDEO_MAX_MODI], video_modi_h[VIDEO_MAX_MODI];
+static int video_nmodi = 0;
+static int video_tipo = 0;            // 0 only the boot size, else the driver's kind (VIDEO_KIND_...)
+
+// The kernel's drawing buffer (backbuffer: the boot screen, the panic
+// screen) and the dirty rectangles' mirror (shadow_buffer), as big as a
+// w x h screen; made again only when it is bigger than they are. 1 if done.
+static uint32_t screen_buffers_px = 0;
+static int screen_buffers(int w, int h) {
+    uint32_t n = (uint32_t)w * (uint32_t)h;
+    if (n <= screen_buffers_px && backbuffer && shadow_buffer) return 1;
+    uint32_t* b = (uint32_t*)kmalloc(n * 4);
+    uint32_t* m = (uint32_t*)kmalloc(n * 4);
+    if (!b || !m) { if (b) kfree(b); if (m) kfree(m); return 0; }
+    for (uint32_t i = 0; i < n; i++) b[i] = 0xFF000000;
+    if (backbuffer) kfree(backbuffer);
+    if (shadow_buffer) kfree(shadow_buffer);
+    backbuffer = b;
+    shadow_buffer = m;
+    shadow_ready = 0;
+    screen_buffers_px = n;
+    return 1;
+}
+
+static void video_aggiungi(int w, int h) {
+    if (w < 640 || h < 480 || w > SCREEN_MAX || h > SCREEN_MAX || video_nmodi >= VIDEO_MAX_MODI) return;
+    for (int i = 0; i < video_nmodi; i++)
+        if (video_modi_w[i] == w && video_modi_h[i] == h) return;
+    video_modi_w[video_nmodi] = w;
+    video_modi_h[video_nmodi] = h;
+    video_nmodi++;
+}
+
+// The sizes: the driver's, and the boot one (always there)
+static void video_init(void) {
+    video_nmodi = 0;
+    video_tipo = 0;
+    if (video_drv) {
+        video_tipo = video_drv->kind;
+        if (video_drv->panel_w) video_aggiungi(video_drv->panel_w, video_drv->panel_h);
+        for (int i = 0; i < video_drv->count && i < VIDEO_SIZES; i++) video_aggiungi(video_drv->w[i], video_drv->h[i]);
+    }
+    video_aggiungi(fb_width, fb_height);
+}
+
+int load_driver(const char* path);      // with the drivers, further down
+// Every driver in /system/drivers/video, until one recognizes the card
+#define VIDEO_DRIVERS "/system/drivers/video"
+static void video_load_drivers(void) {
+    static char names[16][64];
+    int n = ext2_list_dir(VIDEO_DRIVERS, &names[0][0], 64, 16);
+    for (int i = 0; i < n && !video_drv; i++) {
+        int len = 0;
+        while (names[i][len]) len++;
+        if (len < 5 || names[i][len - 4] != '.' || names[i][len - 3] != 'd') continue;   // *.drv
+        char path[96] = VIDEO_DRIVERS "/";
+        int k = 0;
+        while (path[k]) k++;
+        for (int j = 0; j < len && k < 95; j++) path[k++] = names[i][j];
+        path[k] = '\0';
+        load_driver(path);
+    }
+    video_init();
+}
+
+// Accende la misura w x h, se e' fra quelle possibili: 0 se ci riesce.
+// Chi ha lo schermo va avvisato (video_cambiata, piu' sotto).
+static int video_imposta(int w, int h) {
+    int ok = 0;
+    for (int i = 0; i < video_nmodi; i++)
+        if (video_modi_w[i] == w && video_modi_h[i] == h) ok = 1;
+    if (!ok) return -1;
+    if (w == fb_width && h == fb_height) return 0;
+    if (!video_drv) return -1;
+    // The screen black first: its rows change length
+    int rows = fb_height, pitch = fb_pitch ? fb_pitch : fb_width;
+    for (int i = 0; i < rows * pitch; i++) fb[i] = 0xFF000000;
+    if (!screen_buffers(w, h)) return -1;        // the kernel's buffers, as big
+    if (video_drv->set_mode(w, h) != 0) return -1;
+    fb_width = w;
+    fb_height = h;
+    fb_pitch = w;
+    shadow_ready = 0;
+    fb_wc_mark();                                // its pages, write-combining
+    return 0;
 }
 
 // ==========================================
@@ -1018,7 +1177,6 @@ void read_rtc() {
 }
 
 
-
 // ==========================================
 // LETTURA RAM HARDWARE (CMOS)
 // ==========================================
@@ -1046,3592 +1204,6 @@ uint32_t detect_system_ram() {
     
     return 1 + (ext_mem_kb / 1024);
 }
-
-// Piccola funzione di utilità per trasformare un numero in due caratteri di testo (es: 9 -> "09")
-void put_2digits(uint8_t val, char* buf, int offset) {
-    buf[offset] = '0' + (val / 10);
-    buf[offset + 1] = '0' + (val % 10);
-}
-
-
-
-// Prende una finestra e la spinge in cima all'array
-void bring_to_front(int win_idx) {
-    // La tendina appartiene alla finestra che aveva il fuoco: se il fuoco si
-    // sposta, resterebbe aperta sopra un'applicazione che non la possiede.
-    open_menu_win = -1;
-    open_menu_idx = -1;
-    int pos = -1;
-    for(int i = 0; i < MAX_WINDOWS; i++) { if (window_order[i] == win_idx) pos = i; }
-    if (pos <= 0) return; // È già in cima, o non esiste!
-    
-    // Facciamo scivolare tutte le altre finestre di 1 posto verso il basso
-    for(int i = pos; i > 0; i--) { window_order[i] = window_order[i-1]; }
-    window_order[0] = win_idx; // Mettiamo la nostra in cima!
-
-    // ========================================================
-    // PROTEZIONE Z-INDEX DEI MENU
-    // Array esplicito: proteggiamo SOLO i due menu
-    // ========================================================
-    int menus_to_protect[2] = {WIN_TYPE_START_MENU, WIN_TYPE_APP_MENU};
-    
-    for (int m = 0; m < 2; m++) {
-        int menu_type = menus_to_protect[m];
-        int menu_idx = -1;
-        
-        for(int i = 0; i < MAX_WINDOWS; i++) {
-            if(windows[i].active && windows[i].type == menu_type) menu_idx = i;
-        }
-        
-        if (menu_idx != -1) {
-            int menu_pos = -1;
-            for(int i = 0; i < MAX_WINDOWS; i++) { if(window_order[i] == menu_idx) menu_pos = i; }
-            
-            if (menu_pos > 0) {
-                for(int i = menu_pos; i > 0; i--) { window_order[i] = window_order[i-1]; }
-                window_order[0] = menu_idx; // I Menu si riprendono la priorita'
-            }
-        }
-    }
-}
-
-
-int global_creation_count = 0;
-
-// Trova le finestre della Taskbar e le ordina cronologicamente
-int get_taskbar_windows(int* valid_wins_array) {
-    int count = 0;
-    for(int i = 0; i < MAX_WINDOWS; i++) {
-        if(windows[i].active && windows[i].type != WIN_TYPE_START_MENU && windows[i].type != WIN_TYPE_APP_MENU) {
-            valid_wins_array[count++] = i;
-        }
-    }
-    // Bubble Sort in base all'ID di creazione (dal più vecchio al più nuovo)
-    for (int i = 0; i < count - 1; i++) {
-        for (int j = 0; j < count - i - 1; j++) {
-            if (windows[valid_wins_array[j]].creation_id > windows[valid_wins_array[j+1]].creation_id) {
-                int temp = valid_wins_array[j];
-                valid_wins_array[j] = valid_wins_array[j+1];
-                valid_wins_array[j+1] = temp;
-            }
-        }
-    }
-    return count;
-}
-
-
-// Cerca uno slot libero e crea una nuova finestra
-int open_window(int type, const char* title, int x, int y, int w, int h, int owner_pid) {
-    
-    // Iniziamo da 1. Lo slot 0 è permanentemente riservato 
-    // per la logica dello "Zero" dell'SDK (Finestra Madre)
-    for(int i = 1; i < MAX_WINDOWS; i++) {
-        if (windows[i].active == 0) { 
-            windows[i].active = 1;
-            windows[i].type = type;
-
-            // Gli slot delle finestre vengono riciclati: senza questo azzeramento
-            // una nuova app eredita i menu di chi occupava lo slot prima di lei,
-            // e non ha modo di cancellarli perche' un'app senza menu non chiama
-            // mai la syscall che li dichiara.
-            windows[i].menu_count = 0;
-            windows[i].menu_action = 0;
-            for (int m = 0; m < 6; m++) {
-                windows[i].menu_item_count[m] = 0;
-                windows[i].menu_titles[m][0] = '\0';
-            }
-
-            // Lo slot viene riciclato: la memoria della finestra precedente
-            // non vale piu' e va restituita.
-            if (windows[i].cache) { kfree(windows[i].cache); windows[i].cache = 0; }
-            windows[i].cache_ok = 0;
-            
-            // ========================================================================
-            // PUNTO 2: CENTRATURA AUTOMATICA ALL'APERTURA
-            // Se non è un menu di sistema, posiziona la finestra al centro del desktop
-            // ========================================================================
-            if (type != WIN_TYPE_START_MENU && type != WIN_TYPE_APP_MENU) {
-                x = (fb_width - w) / 2;
-                y = (fb_height - 30 - h) / 2; // Centrato nell'area utile sopra la taskbar
-                if (x < 0) x = 0;
-                if (y < 0) y = 0;
-            }
-            
-            windows[i].x = x; windows[i].y = y;
-            windows[i].w = w; windows[i].h = h;
-            windows[i].creation_id = global_creation_count++;
-            windows[i].owner_pid = owner_pid; // SALVIAMO IL PROPRIETARIO
-
-            // ========================================================================
-            // PUNTO 1: Salviamo la dimensione di partenza come base personalizzata
-            // ========================================================================
-            windows[i].base_w = w;
-            windows[i].base_h = h;
-            windows[i].min_w = w; 
-            windows[i].min_h = h;
-            windows[i].dev_min_w = 0;   // lo slot potrebbe essere riciclato
-            windows[i].dev_min_h = 0;
-
-
-            // Aree di testo: il buffer della finestra precedente in questo
-            // slot va restituito, e le aree ripartono vuote.
-            for (int t = 0; t < TA_MAX; t++) {
-                if (windows[i].ta[t].buf) kfree(windows[i].ta[t].buf);
-                windows[i].ta[t].buf = 0;
-                windows[i].ta[t].len = 0;
-                windows[i].ta[t].cursor = 0;
-                windows[i].ta[t].scroll = 0;
-                windows[i].ta[t].version++;
-            }
-            
-            // ASSEGNAZIONE INTELLIGENTE DELL'ICONA IN BASE AL TIPO
-            if (type == WIN_TYPE_TERMINAL) windows[i].icon_id = 1; // Icona Terminale (1)
-            else windows[i].icon_id = 0; // Icona Finestra Generica (0)
-
-            
-            // Copiamo il percorso completo per la nuvoletta (max 63 caratteri)
-            int p = 0; while (title[p] != '\0' && p < 63) { windows[i].full_path[p] = title[p]; p++; }
-            windows[i].full_path[p] = '\0';
-
-            // Estraiamo solo il nome finale per la barra del titolo (es: "editor.edxi")
-            int last_slash = -1;
-            for (int k = 0; k < p; k++) { if (windows[i].full_path[k] == '/') last_slash = k; }
-            
-            int t = 0;
-            if (last_slash != -1) {
-                int start = last_slash + 1; // Partiamo da dopo lo slash
-                while(windows[i].full_path[start] != '\0' && t < 31) { windows[i].title[t++] = windows[i].full_path[start++]; }
-            } else {
-                while(windows[i].full_path[t] != '\0' && t < 31) { windows[i].title[t] = windows[i].full_path[t]; t++; }
-            }
-            windows[i].title[t] = '\0';
-
-            // Svuotiamo la memoria privata della finestra
-            windows[i].t_len = 0;
-            windows[i].t_cursor = 0;
-            windows[i].t_scroll = 0;
-            windows[i].t_head = 0; // Azzera l'indice
-            windows[i].ui_count = 0;
-            
-            // FIX VISIBILITÀ MENU/TERMINALI:
-            // Solo le App personalizzate (APP_GUI) partono nascoste in attesa del setup.
-            // I menu di sistema e i terminali nascono immediatamente visibili!
-            windows[i].is_initializing = (type == WIN_TYPE_APP_GUI) ? 1 : 0; 
-            
-            windows[i].is_maximized = 0; // Partono sempre in modalità normale
-            windows[i].is_minimized = 0; 
-            for(int r=0; r<TERM_MAX_ROWS; r++) windows[i].t_history[r][0] = '\0';
-
-            bring_to_front(i); // Quando apro un'app, appare subito in primo piano
-            global_active_win = i; // Prende subito il Focus
-            return i; // Ritorna l'ID (l'indice) della nuova finestra
-        }
-    }
-    return -1; // Errore: Troppe finestre aperte
-}
-
-// Inizializza il Desktop all'avvio
-void init_window_manager() {
-    // Svuotiamo la memoria
-    for(int i = 0; i < MAX_WINDOWS; i++) {
-        windows[i].active = 0;
-        window_order[i] = i; // Inizialmente l'ordine è 0, 1, 2, 3...
-    }
-    
-    // Qui c'era il comando per aprire un terminale all'avvio. Un passaggio storico
-    // che rimane un ricordo di quando il sistema non aveva nemmeno un menu
-    // (quindi l'ho commentato anziché eliminarlo)
-    //open_window(WIN_TYPE_TERMINAL, "Ante-M OS x86", 262, 184, 500, 400);
-    
-}
-
-// --- GESTORE DELLE SYSCALL 0x80 (Modello Linux Standard) ---
-
-
-
-// Aggiorna magneticamente il target della Taskbar
-void update_taskbar_state() {
-    int needs_docking = 0;
-    for(int i = 0; i < MAX_WINDOWS; i++) {
-        if (windows[i].active && !windows[i].is_minimized && windows[i].is_maximized) {
-            if (windows[i].type != WIN_TYPE_START_MENU && windows[i].type != WIN_TYPE_APP_MENU) {
-                needs_docking = 1;
-                break;
-            }
-        }
-    }
-    // Se c'è una finestra massimizzata va a 0 (tocca il fondo), altrimenti torna a 5 (fluttua)
-    taskbar_target_offset = needs_docking ? 0 : 5;
-}
-
-void draw_top_panel() {
-    uint32_t title_light = active_theme.titlebar_base;
-    uint32_t title_dark  = active_theme.titlebar_lines;
-
-    // A. Sfondo barra a tutta larghezza
-    draw_rect(0, 0, fb_width, PANEL_BAR_H, title_light);
-
-    // B. Linee decorative scure (stesso passo 6px della barra del titolo)
-    for (int ly = 1; ly < PANEL_BAR_H; ly += 6) {
-        int h = 4;
-        if (ly + h > PANEL_BAR_H) h = PANEL_BAR_H - ly;
-        if (h > 0) draw_rect(0, ly, fb_width, h, title_dark);
-    }
-
-    // C. Gradiente di luce (bianco che sfuma verso il basso)
-    for (int py = 0; py < PANEL_BAR_H; py++) {
-        int white_mix = 30 - (py * 30 / PANEL_BAR_H);
-        if (white_mix <= 0) continue;
-        uint32_t* row = &backbuffer[py * fb_width];
-        for (int px = 0; px < fb_width; px++) {
-            uint32_t cp = row[px];
-            uint32_t r = (cp >> 16) & 0xFF, g = (cp >> 8) & 0xFF, b = cp & 0xFF;
-            r += (255 - r) * white_mix / 100;
-            g += (255 - g) * white_mix / 100;
-            b += (255 - b) * white_mix / 100;
-            row[px] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
-
-    // D. Ombra nera sfumata sotto la barra
-    for (int i = 0; i < PANEL_SHADOW_H; i++) {
-        int py = PANEL_BAR_H + i;
-        if (py < 0 || py >= fb_height) continue;
-        int f = (PANEL_SHADOW_H - i) * 100 / PANEL_SHADOW_H;
-        int dark = 28 * f / 100 * f / 100;      // % di nero, caduta quadratica
-        uint32_t* row = &backbuffer[py * fb_width];
-        for (int px = 0; px < fb_width; px++) {
-            uint32_t cp = row[px];
-            uint32_t r = ((cp >> 16) & 0xFF) * (100 - dark) / 100;
-            uint32_t g = ((cp >> 8) & 0xFF) * (100 - dark) / 100;
-            uint32_t b = (cp & 0xFF) * (100 - dark) / 100;
-            row[px] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
-}
-
-// Radice quadrata intera (Newton) per il raccordo curvo dell'ombra (serve per l'omnbra delle finestre)
-static int shadow_isqrt(int n) {
-    if (n <= 0) return 0;
-    int x = n, y = (x + 1) / 2;
-    while (y < x) { x = y; y = (x + n / x) / 2; }
-    return x;
-}
-
-// ----------------------------------------------------------------------------
-// Ombra delle finestre, precalcolata. L'intensita' dipende solo da quanto un
-// pixel dista dal bordo della finestra (dx di lato, dy sotto), non dalle sue
-// dimensioni: una sola tabella 13x13 vale per tutte le finestre. Prima si
-// calcolava per ogni pixel una radice quadrata col metodo di Newton, cioe' una
-// catena di divisioni, che sotto emulazione sono tra le operazioni piu' lente.
-// Il risultato e' identico al pixel.
-// ----------------------------------------------------------------------------
-#define SH_SIDE    8     // estensione ombre laterali
-#define SH_BOT     12    // estensione ombra inferiore
-#define SH_D       26    // intensita' massima (% di nero)
-#define SH_TOP_OFF 6     // le ombre laterali partono qualche px piu' in basso
-#define SH_REACH   12    // il maggiore fra SH_SIDE e SH_BOT
-
-static uint8_t sh_tab[SH_REACH + 1][SH_REACH + 1];   // [dy][dx] -> % di nero
-static int sh_ready = 0;
-
-static void shadow_build(void) {
-    for (int dy = 0; dy <= SH_REACH; dy++) {
-        for (int dx = 0; dx <= SH_REACH; dx++) {
-            int nx = dx * 100 / SH_SIDE;
-            int ny = dy * 100 / SH_BOT;
-            int nd = shadow_isqrt(nx * nx + ny * ny);
-            int dark = 0;
-            if ((dx || dy) && nd < 100) {
-                int f = 100 - nd;                    // 100 al bordo, 0 al limite
-                dark = SH_D * f / 100 * f / 100;     // caduta quadratica
-            }
-            sh_tab[dy][dx] = (uint8_t)dark;
-        }
-    }
-    sh_ready = 1;
-}
-
-void draw_window_shadow(int x, int y, int w, int h) {
-    if (!sh_ready) shadow_build();
-
-    int x0 = x - SH_REACH, x1 = x + w + SH_REACH;
-    int y0 = y, y1 = y + h + SH_REACH;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > fb_width)  x1 = fb_width;
-    if (y1 > fb_height) y1 = fb_height;
-
-    for (int py = y0; py < y1; py++) {
-        uint32_t* row = &backbuffer[py * fb_width];
-        int dy = (py >= y + h) ? py - (y + h) + 1 : 0;
-
-        // Accanto alla finestra le ombre laterali hanno un imbocco sfumato che
-        // dipende solo dalla riga: si calcola una volta per riga, non per pixel.
-        int fade = SH_SIDE;                       // SH_SIDE = nessuna attenuazione
-        if (dy == 0) {
-            int r = py - (y + SH_TOP_OFF);
-            if (r < 0) continue;                  // primissime righe: nessuna ombra
-            if (r < SH_SIDE) fade = r;
-        }
-
-        for (int px = x0; px < x1; px++) {
-            // L'interno della finestra non va nemmeno visitato
-            if (dy == 0 && px >= x && px < x + w) { px = x + w - 1; continue; }
-
-            int dx = 0;
-            if (px < x)           dx = x - px;
-            else if (px >= x + w) dx = px - (x + w) + 1;
-
-            int dark = sh_tab[dy][dx];
-            if (fade < SH_SIDE) dark = dark * fade / SH_SIDE;
-            if (dark <= 0) continue;
-
-            uint32_t cp = row[px];
-            uint32_t r = ((cp >> 16) & 0xFF) * (100 - dark) / 100;
-            uint32_t g = ((cp >> 8)  & 0xFF) * (100 - dark) / 100;
-            uint32_t b = (cp & 0xFF)         * (100 - dark) / 100;
-            row[px] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    }
-}
-
-// ============================================================================
-// AREA DI TESTO MULTILINEA: impaginazione, cursore, tastiera, click
-// ============================================================================
-#define TA_LINE_H 16      // altezza di una riga
-#define TA_SB_W   8       // larghezza della barra di scorrimento
-
-// Inizi di riga dopo l'andata a capo. Un solo array condiviso: il kernel ha un
-// solo ciclo principale, quindi due impaginazioni non avvengono mai insieme.
-static int ta_starts[TA_CAP + 2];
-
-// ============================================================================
-// TESTO: DA UTF-8 A LATIN-1
-// Dentro il sistema ogni carattere occupa un solo byte, con la codifica
-// Latin-1 (ISO-8859-1): le lettere accentate stanno fra 192 e 255, ed e' li'
-// che il font le disegna. Il testo che arriva da fuori - le stringhe delle app,
-// che il compilatore scrive in UTF-8, e le risposte di Ollama - si converte
-// qui, una volta sola, all'ingresso. Cosi' larghezze, andate a capo e cursori
-// continuano a contare un byte per carattere.
-// ============================================================================
-
-// Un carattere Unicode nel byte Latin-1 che gli somiglia di piu'.
-// 0 = da tralasciare (le emoji); '?' = non rappresentabile.
-static unsigned char latin1_from_cp(uint32_t cp) {
-    if (cp < 0x80) return (unsigned char)cp;
-    if (cp == 0xA0) return ' ';                          // spazio non separabile
-    if (cp > 0xA0 && cp <= 0xFF) return (unsigned char)cp;
-    switch (cp) {
-        // La punteggiatura "tipografica" che i modelli linguistici amano tanto
-        case 0x2018: case 0x2019: case 0x201A: case 0x2032: return '\'';
-        case 0x201C: case 0x201D: case 0x201E: case 0x2033: return '"';
-        case 0x2013: case 0x2014: case 0x2212:              return '-';
-        case 0x2022:                                        return '*';
-        case 0x2026:                                        return '.';
-    }
-    if (cp >= 0x10000) return 0;
-    return '?';
-}
-
-// Legge un carattere UTF-8 da s (n byte disponibili al massimo) e dice quanti
-// ne ha consumati. Un byte che non apre una sequenza UTF-8 valida si prende
-// cosi' com'e': e' gia' Latin-1, e passare due volte di qui non lo rovina.
-static unsigned char utf8_take(const unsigned char* s, int n, int* used) {
-    unsigned char c = s[0];
-    if (c < 0x80) { *used = 1; return c; }
-    if ((c & 0xE0) == 0xC0 && n >= 2 && (s[1] & 0xC0) == 0x80) {
-        *used = 2;
-        return latin1_from_cp(((uint32_t)(c & 0x1F) << 6) | (s[1] & 0x3F));
-    }
-    if ((c & 0xF0) == 0xE0 && n >= 3 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
-        *used = 3;
-        return latin1_from_cp(((uint32_t)(c & 0x0F) << 12) |
-                              ((uint32_t)(s[1] & 0x3F) << 6) | (s[2] & 0x3F));
-    }
-    if ((c & 0xF8) == 0xF0 && n >= 4 && (s[1] & 0xC0) == 0x80 &&
-        (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
-        *used = 4;
-        return 0;                                        // emoji: si tralascia
-    }
-    *used = 1;
-    return c;                                            // gia' Latin-1
-}
-
-// Copia src in dst convertendolo. src_max limita la lettura, per il testo che
-// arriva dalla memoria di un'app e potrebbe non essere terminato.
-static int utf8_to_latin1(char* dst, int dst_max, const char* src, int src_max) {
-    const unsigned char* s = (const unsigned char*)src;
-    int i = 0, o = 0;
-    while (i < src_max && s[i] && o < dst_max - 1) {
-        int used;
-        unsigned char c = utf8_take(s + i, src_max - i, &used);
-        i += used;
-        if (c) dst[o++] = (char)c;
-    }
-    dst[o] = '\0';
-    return o;
-}
-
-// Aggiunge testo UTF-8 in coda a un'area di testo, convertendolo
-static void ta_append_text(textarea_t* ta, const char* src) {
-    const unsigned char* s = (const unsigned char*)src;
-    int i = 0;
-    while (s[i] && ta->len < TA_CAP) {
-        int used;
-        unsigned char c = utf8_take(s + i, 4, &used);    // stringa terminata: bastano 4
-        i += used;
-        if (c) ta->buf[ta->len++] = (char)c;
-    }
-}
-
-static int ta_char_w(unsigned char c) {
-    if (c == ' ') return 5;
-    if (FONT_HAS(c)) return font_prop[c].width + 1;
-    return 8;
-}
-
-static int ta_inner_w(gui_element_t* el) { return el->w - 8 - TA_SB_W; }
-
-static int ta_visible(gui_element_t* el) {
-    int v = (el->h - 8) / TA_LINE_H;
-    return v < 1 ? 1 : v;
-}
-
-static void ta_alloc(textarea_t* ta) {
-    ta->buf = (char*)kmalloc(TA_CAP + 1);
-    if (ta->buf) ta->buf[0] = '\0';
-    ta->len = 0;
-    ta->cursor = 0;
-    ta->scroll = 0;
-    ta->version++;
-}
-
-// Divide il testo in righe che stanno nella larghezza data. Una riga finisce a
-// un '\n' oppure quando la parola successiva non ci sta piu': in quel caso si
-// va a capo dopo l'ultimo spazio, e una parola piu' lunga dell'intera riga
-// viene spezzata di netto. Restituisce il numero di righe.
-static int ta_layout(textarea_t* ta, int width) {
-    const char* s = ta->buf;
-    int len = ta->len;
-    int n = 0;
-    int ls = 0, x = 0, last_sp = -1, i = 0;
-
-    ta_starts[n++] = 0;
-    while (i < len && n < TA_CAP + 1) {
-        unsigned char c = (unsigned char)s[i];
-        if (c == '\n') {
-            ls = i + 1;
-            ta_starts[n++] = ls;
-            x = 0;
-            last_sp = -1;
-            i++;
-            continue;
-        }
-        int cw = ta_char_w(c);
-        if (x + cw > width && i > ls) {
-            ls = (last_sp >= ls) ? last_sp + 1 : i;
-            ta_starts[n++] = ls;
-            // La nuova riga comincia con il pezzo di parola gia' percorso
-            x = 0;
-            last_sp = -1;
-            for (int k = ls; k < i; k++) {
-                x += ta_char_w((unsigned char)s[k]);
-                if (s[k] == ' ') last_sp = k;
-            }
-            continue;   // si rivaluta lo stesso carattere sulla riga nuova
-        }
-        if (c == ' ') last_sp = i;
-        x += cw;
-        i++;
-    }
-    return n;
-}
-
-// Riga che contiene la posizione pos
-static int ta_line_of(int n, int pos) {
-    int L = 0;
-    while (L + 1 < n && ta_starts[L + 1] <= pos) L++;
-    return L;
-}
-
-// Fine della riga L, escluso l'eventuale '\n' che la chiude
-static int ta_line_end(textarea_t* ta, int n, int L) {
-    int e = (L + 1 < n) ? ta_starts[L + 1] : ta->len;
-    if (e > ta_starts[L] && ta->buf[e - 1] == '\n') e--;
-    return e;
-}
-
-// Distanza in pixel fra l'inizio della riga L e la posizione pos
-static int ta_x_of(textarea_t* ta, int L, int pos) {
-    int x = 0;
-    for (int i = ta_starts[L]; i < pos && i < ta->len; i++)
-        x += ta_char_w((unsigned char)ta->buf[i]);
-    return x;
-}
-
-// Posizione nel testo piu' vicina alla coordinata px sulla riga L
-static int ta_pos_at_x(textarea_t* ta, int n, int L, int px) {
-    int b = ta_line_end(ta, n, L);
-    int x = 0;
-    for (int i = ta_starts[L]; i < b; i++) {
-        int cw = ta_char_w((unsigned char)ta->buf[i]);
-        if (px < x + cw / 2) return i;
-        x += cw;
-    }
-    return b;
-}
-
-static int ta_readonly(gui_element_t* el) { return (el->color2 & 0x100) != 0; }
-
-// Se il fuoco e' su un'area di testo della finestra in primo piano, la restituisce
-static int ta_focus(int top_win, textarea_t** ta, gui_element_t** el) {
-    if (focused_window_id < 0 || focused_window_id != top_win || focused_element_idx < 0) return 0;
-    window_t* fw = &windows[focused_window_id];
-    if (focused_element_idx >= fw->ui_count) return 0;
-    gui_element_t* e = &fw->ui_elements[focused_element_idx];
-    if (e->type != 6) return 0;
-    int t = e->color2 & 0xFF;
-    if (t >= TA_MAX || !fw->ta[t].buf) return 0;
-    *ta = &fw->ta[t];
-    *el = e;
-    return 1;
-}
-
-// Frecce sinistra/destra: il cursore scorre nel testo
-static void ta_move_h(textarea_t* ta, gui_element_t* el, int d) {
-    if (ta_readonly(el)) return;
-    ta->cursor += d;
-    if (ta->cursor < 0) ta->cursor = 0;
-    if (ta->cursor > ta->len) ta->cursor = ta->len;
-    ta->version++;
-}
-
-// Frecce su/giu' e pagine. In sola lettura non c'e' un cursore da spostare:
-// si fa scorrere il testo. Altrimenti il cursore cambia riga cercando di
-// restare alla stessa distanza dal margine sinistro.
-static void ta_move_v(textarea_t* ta, gui_element_t* el, int d) {
-    if (ta_readonly(el)) {
-        ta->scroll += d;
-        if (ta->scroll < 0) ta->scroll = 0;
-        ta->version++;
-        return;
-    }
-    int n = ta_layout(ta, ta_inner_w(el));
-    int L = ta_line_of(n, ta->cursor);
-    int x = ta_x_of(ta, L, ta->cursor);
-    int T = L + d;
-    if (T < 0) T = 0;
-    if (T >= n) T = n - 1;
-    ta->cursor = ta_pos_at_x(ta, n, T, x);
-    ta->version++;
-}
-
-// Un carattere digitato: inserimento, cancellazione, ritorno a capo
-static void ta_key(textarea_t* ta, gui_element_t* el, char c) {
-    if (ta_readonly(el)) return;
-    if (c == '\b') {
-        if (ta->cursor > 0) {
-            for (int k = ta->cursor; k <= ta->len; k++) ta->buf[k - 1] = ta->buf[k];
-            ta->cursor--;
-            ta->len--;
-        }
-    } else if (c == '\n' || (c >= 32 && c <= 126)) {
-        if (ta->len < TA_CAP) {
-            for (int k = ta->len; k >= ta->cursor; k--) ta->buf[k + 1] = ta->buf[k];
-            ta->buf[ta->cursor++] = c;
-            ta->len++;
-        }
-    }
-    ta->version++;
-}
-
-// Click dentro l'area: sulla barra di scorrimento sfoglia di una pagina, sul
-// testo posiziona il cursore. rx e ry sono relativi all'angolo dell'area.
-static void ta_click(textarea_t* ta, gui_element_t* el, int rx, int ry) {
-    int vis = ta_visible(el);
-    if (rx >= el->w - 2 - TA_SB_W) {
-        ta->scroll += (ry < el->h / 2) ? -vis : vis;
-        if (ta->scroll < 0) ta->scroll = 0;
-    } else if (!ta_readonly(el)) {
-        int n = ta_layout(ta, ta_inner_w(el));
-        int L = ta->scroll + (ry - 4) / TA_LINE_H;
-        if (L < 0) L = 0;
-        if (L >= n) L = n - 1;
-        ta->cursor = ta_pos_at_x(ta, n, L, rx - 4);
-    }
-    ta->version++;
-}
-
-
-// ----------------------------------------------------------------------------
-// Finestra di applicazione (WIN_TYPE_APP_GUI): disegna gli elementi inviati
-// dall'app via syscall (rettangoli, bottoni, testo, textbox) e la scrollbar.
-// 'w' e' l'indice della finestra: serve per i confronti di focus/proprieta'.
-// ----------------------------------------------------------------------------
-static void render_app_gui(window_t* win, int w, int top_app_win,
-                           int mouse_x, int mouse_y, int is_clicking) {
-
-            
-    // 1. Coordinate Logiche (Intatte per non sfasare i bottoni delle App)
-    int app_x = win->x + 4;
-    int app_y = win->y + 32; 
-    
-    // 2. Coordinate Fisiche della Tela (Incastro perfetto a 1px)
-    int canvas_x = win->x + 1;
-    int canvas_y = win->y + 32;
-    int canvas_w = win->w - 2;
-    int canvas_h = win->h - 33; 
-    
-    uint32_t bg_color = 0xFFFFFFFF; // Bianco Puro
-
-    // ========================================================================
-    // A. SFONDO CENTRALE PINSTRIPE (Righe da 2 pixel)
-    // ========================================================================
-    draw_rect(canvas_x, canvas_y, canvas_w, canvas_h, bg_color);
-
-    uint32_t pinstripe_color = 0xFFE8E8E8; 
-    
-    // PASSO DI 4 PIXEL: Disegna 2 pixel di riga grigia e lascia 2 pixel di spazio bianco!
-    for (int ly = canvas_y + 2; ly < canvas_y + canvas_h; ly += 4) {
-        int h = 2; // Spessore della linea aumentato a 2 pixel
-        
-        // Sicurezza: se la linea sborda fuori dal basso della finestra, la tagliamo
-        if (ly + h > canvas_y + canvas_h) h = (canvas_y + canvas_h) - ly;
-        
-        draw_rect(canvas_x, ly, canvas_w, h, pinstripe_color);
-    }
-
-    // IL BLOCCO "B" DEI VECCHI ANGOLI INFERIORI È STATO ELIMINATO!
-    // La finestra è squadrata e pulita.
-    
-    
-    
-    
-    
-    // Disegna tutto quello che l'App ha ordinato nella sua Display List
-    for(int e = 0; e < win->ui_count; e++) {
-        gui_element_t* el = &win->ui_elements[e];
-        int ex = app_x + el->x;
-        int ey = app_y + el->y;
-        
-        if (el->type == 1) { // 1 = Pannello Satinato Dinamico
-            uint32_t p_br = (el->color1 >> 16) & 0xFF;
-            uint32_t p_bg = (el->color1 >> 8) & 0xFF;
-            uint32_t p_bb = el->color1 & 0xFF;
-
-            // Clipping di sicurezza per non disegnare fuori dal monitor
-            int p_sx = ex; if (p_sx < 0) p_sx = 0;
-            int p_sy = ey; if (p_sy < 0) p_sy = 0;
-            int p_ex = ex + el->w; if (p_ex > fb_width) p_ex = fb_width;
-            int p_ey = ey + el->h; if (p_ey > fb_height) p_ey = fb_height;
-
-            for (int py = p_sy; py < p_ey; py++) {
-                uint32_t* row_ptr = &backbuffer[py * fb_width];
-                for (int px = p_sx; px < p_ex; px++) {
-                    // Mappiamo la texture usando le coordinate relative al pannello
-                    uint32_t rel_x = px - ex; 
-                    uint32_t rel_y = py - ey;
-                    uint32_t n = rel_x + (rel_y * 57325);
-                    n = (n << 13) ^ n;
-                    uint32_t nn = (n * (n * n * 15731 + 789221) + 1376312589);
-                    
-                    // Escursione di +/- 18 sul colore base
-                    int shift = ((nn % 7) - 3) * 6; 
-                    
-                    int mod_r = p_br + shift;
-                    int mod_g = p_bg + shift;
-                    int mod_b = p_bb + shift;
-                    
-                    // Clipping anti-corruzione per colori estremi (bianco o nero)
-                    if (mod_r < 0) mod_r = 0; else if (mod_r > 255) mod_r = 255;
-                    if (mod_g < 0) mod_g = 0; else if (mod_g > 255) mod_g = 255;
-                    if (mod_b < 0) mod_b = 0; else if (mod_b > 255) mod_b = 255;
-
-                    row_ptr[px] = 0xFF000000 | (mod_r << 16) | (mod_g << 8) | mod_b;
-                }
-            }
-        }
-        else if (el->type == 2) { // 2 = Bottone 3D
-            // Rileviamo se il mouse sta fisicamente premendo QUESTO bottone
-            int is_pressed = 0;
-            if (is_clicking && w == top_app_win && mouse_x >= ex && mouse_x <= ex + el->w && mouse_y >= ey && mouse_y <= ey + el->h) {
-                is_pressed = 1;
-            }
-            
-            uint32_t light  = 0xFFFFFFFF;
-            uint32_t shadow = 0xFF575757;
-
-            // BUTTON_DEFAULT (0) = colore del tema. Qualunque altro valore e'
-            // una scelta dell'app: velo, bordo e stato premuto si ricavano da li'.
-            uint32_t body, veil, rim, body_pressed;
-            if (el->color1 == BUTTON_DEFAULT) {
-                body         = active_theme.button_body;
-                body_pressed = active_theme.button_body_pressed;
-                veil         = active_theme.button_veil;
-                rim          = active_theme.button_rim;
-            } else {
-                body         = el->color1;
-                body_pressed = gfx_derive_pressed(body);
-                veil         = gfx_derive_veil(body);
-                rim          = gfx_derive_rim(body);
-            }
-
-            uint32_t btn_bg = body;
-            if (is_pressed) {
-                // draw_button() rialza il corpo di 4/3 quando il light non e'
-                // bianco: pre-scuriamo di 3/4 per ottenere il colore voluto.
-                btn_bg = 0xFF000000
-                    | ((((body_pressed >> 16) & 0xFF) * 3 / 4) << 16)
-                    | ((((body_pressed >>  8) & 0xFF) * 3 / 4) <<  8)
-                    |  ((  body_pressed        & 0xFF) * 3 / 4);
-                light = 0xFFC0C0C0;
-            }
-
-            gfx_style_aqua(veil, rim);
-            draw_button(ex, ey, el->w, el->h, btn_bg, light, shadow);
-            draw_button_rays(ex, ey, el->w, el->h, RAYS_AUTO,
-                             is_pressed ? 55 : 70, active_theme.button_rays);
-            gfx_style_reset();
-            
-            // =======================================================
-            // TESTO DEL BOTTONE (Fisso, incollato sotto al vetro!)
-            // =======================================================
-            int text_width_px = get_prop_string_width_bold(el->text);
-            int text_x = ex + (el->w / 2) - (text_width_px / 2);
-            int text_y = ey + (el->h / 2) - 10;   // alzato di 2px
-
-            draw_prop_string_bold_shadow(el->text, text_x, text_y, 3, 0xFF000000, 24);
-            draw_prop_string_bold(el->text, text_x, text_y, el->color2);
-        }
-
-        else if ((el->type & 0xFF) == 3) { // 3 = Testo Libero
-            // Se il bit 0x0400 è acceso, usa la funzione Bold
-            if (el->type & 0x0400) {
-                draw_prop_string_bold(el->text, ex, ey, el->color1);
-            } else {
-                draw_prop_string(el->text, ex, ey, el->color1);
-            }
-        }
-        
-        else if (el->type == 4) {
-            draw_textfield(ex, ey, el->w, el->h, el->color1); 
-            
-            // 1. Calcoliamo la larghezza del testo fino al cursore
-            int cursor_offset = 0;
-            for (int k = 0; k < focused_cursor_pos && el->text[k] != '\0'; k++) {
-                unsigned char uc = (unsigned char)el->text[k];
-                if (FONT_HAS(uc)) {
-                    if (uc == ' ') cursor_offset += 5;
-                    else cursor_offset += font_prop[uc].width + 1;
-                } else cursor_offset += 8;
-            }
-            
-            // 2. Calcolo Scorrimento Orizzontale (Scroll_X)
-            int text_area_w = el->w - 8; 
-            int scroll_x = 0;
-            
-            // Solo se questa textbox ha il focus ed è in uso, la facciamo scorrere
-            if (w == top_app_win && focused_window_id == w && focused_element_idx == e) {
-                if (cursor_offset > text_area_w - 12) {
-                    scroll_x = cursor_offset - (text_area_w - 12); // Spingiamo il testo a sinistra
-                }
-            }
-
-            // 3. DISEGNO TESTO TAGLIATO SUI BORDI (Clipping)
-            draw_prop_string_clipped(el->text, ex + 4 - scroll_x, ey + 4, 0xFF000000, ex + 2, ey + 2, el->w - 4, el->h - 4);
-            
-            // =======================================================
-            // 4. DISEGNO DEL CURSORE A BLOCCO (Proporzionale NATIVO)
-            // =======================================================
-            if (w == top_app_win && focused_window_id == w && focused_element_idx == e && blink_counter < 50) {
-                
-                int cx = ex + 4 + cursor_offset - scroll_x;
-                int cy = ey + 4;
-                char char_under_cursor = el->text[focused_cursor_pos];
-                
-                int block_w = 8; 
-                if (char_under_cursor != '\0' && FONT_HAS((unsigned char)char_under_cursor)) {
-                    if (char_under_cursor == ' ') block_w = 5;
-                    else block_w = font_prop[(unsigned char)char_under_cursor].width + 1;
-                }
-                
-                // Disegniamo il blocco SOLO se non sborda fuori dai margini della scatola
-                if (cx >= ex + 2 && cx + block_w <= ex + el->w - 2) {
-                    draw_rect(cx, cy, block_w, 16, 0xFF000000);
-                    
-                    // Invertiamo il colore stampandoci sopra (sempre col clipping!)
-                    if (char_under_cursor != '\0') {
-                        char temp_str[2] = {char_under_cursor, '\0'};
-                        draw_prop_string_clipped(temp_str, cx, cy, 0xFFFFFFFF, ex + 2, ey + 2, el->w - 4, el->h - 4);
-                    }
-                }
-            }
-        }
-
-        else if (el->type == 6) { // 6 = AREA DI TESTO MULTILINEA
-            draw_textfield(ex, ey, el->w, el->h, el->color1);
-
-            int ti = el->color2 & 0xFF;
-            if (ti < TA_MAX && win->ta[ti].buf) {
-                textarea_t* ta = &win->ta[ti];
-                int ro  = ta_readonly(el);
-                int n   = ta_layout(ta, ta_inner_w(el));
-                int vis = ta_visible(el);
-                int focused = (w == top_app_win && focused_window_id == w && focused_element_idx == e);
-                int cl  = ta_line_of(n, ta->cursor);
-
-                // Mentre si scrive, il cursore resta sempre in vista
-                if (focused && !ro) {
-                    if (cl < ta->scroll) ta->scroll = cl;
-                    if (cl >= ta->scroll + vis) ta->scroll = cl - vis + 1;
-                }
-                int max_scroll = n - vis;
-                if (max_scroll < 0) max_scroll = 0;
-                if (ta->scroll > max_scroll) ta->scroll = max_scroll;
-                if (ta->scroll < 0) ta->scroll = 0;
-
-                // Righe visibili, tagliate prima della barra di scorrimento
-                int clip_w = el->w - 4 - TA_SB_W;
-                for (int L = ta->scroll; L < n && L < ta->scroll + vis; L++) {
-                    int a = ta_starts[L], b = ta_line_end(ta, n, L);
-                    char line[256];
-                    int k = 0;
-                    for (int i = a; i < b && k < 255; i++) line[k++] = ta->buf[i];
-                    line[k] = '\0';
-                    draw_prop_string_clipped(line, ex + 4, ey + 4 + (L - ta->scroll) * TA_LINE_H,
-                                             0xFF000000, ex + 2, ey + 2, clip_w, el->h - 4);
-                }
-
-                // Cursore: una barretta sottile, piu' naturale del blocco quando
-                // il testo va a capo e il cursore si muove anche in verticale
-                if (focused && !ro && blink_counter < 50 &&
-                    cl >= ta->scroll && cl < ta->scroll + vis) {
-                    int cx = ex + 4 + ta_x_of(ta, cl, ta->cursor);
-                    int cy = ey + 4 + (cl - ta->scroll) * TA_LINE_H;
-                    if (cx < ex + 2 + clip_w) draw_rect(cx, cy, 2, TA_LINE_H, 0xFF000000);
-                }
-
-                // Barra di scorrimento, solo se il testo non ci sta tutto
-                if (n > vis) {
-                    int sx = ex + el->w - 2 - TA_SB_W;
-                    int sy = ey + 2, sh = el->h - 4;
-                    draw_rect(sx, sy, TA_SB_W, sh, 0xFFE0E0E0);
-                    int th = sh * vis / n;
-                    if (th < 12) th = 12;
-                    int tyy = sy + (sh - th) * ta->scroll / max_scroll;
-                    draw_rect(sx + 1, tyy, TA_SB_W - 2, th, 0xFF909090);
-                }
-            }
-        }
-        else if (el->type == 7) { // 7 = DISPLAY DI VETRO
-            draw_glass_display(ex, ey, el->w, el->h, el->color1);
-
-            // Cifre ingrandite se il display e' abbastanza alto, allineate a
-            // destra come su ogni calcolatrice, centrate in verticale
-            int sc = (el->h >= 48) ? 2 : 1;
-            int tw = get_prop_string_width_bold_scaled(el->text, sc);
-            // Un testo troppo lungo per le cifre grandi torna alla misura
-            // normale, invece di uscire dal vetro
-            if (sc == 2 && tw > el->w - 20) {
-                sc = 1;
-                tw = get_prop_string_width_bold_scaled(el->text, sc);
-            }
-            int tx = ex + el->w - 12 - tw;
-            if (tx < ex + 8) tx = ex + 8;
-            int ty = ey + (el->h - 16 * sc) / 2;
-
-            draw_prop_string_bold_scaled(el->text, tx + 1, ty + 1, 0xFF000000, sc, 90);  // ombra
-            draw_prop_string_bold_scaled(el->text, tx, ty, el->color2, sc, 255);
-        }
-        else if (el->type == 5) { // 5 = IMMAGINE RAW a 32-bit
-            // 1. Cerchiamo chi è il proprietario di questa finestra
-            int app_pid = -1;
-            for(int p=1; p<MAX_PROCESSES; p++) {
-                if (process_table[p].active && process_table[p].linked_window == w) app_pid = p;
-            }
-
-            if (app_pid > 0) {
-                // ==========================================
-                // INIZIO SEZIONE CRITICA (Protezione Timer)
-                // Salviamo lo stato attuale del processore e disattiviamo gli interrupt!
-                // ==========================================
-                uint32_t flags;
-                asm volatile("pushf \n pop %0 \n cli" : "=r"(flags));
-
-                // 2. MAGIA: Colleghiamo il cervello del Kernel alla RAM privata di questa specifica App
-                page_directory[256] = ((uint32_t)process_table[app_pid].page_table) | 0x07;
-                asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax"); // Flush TLB
-
-                // 3. Ora possiamo leggere l'immagine in totale sicurezza
-                uint32_t* pixels = (uint32_t*)el->color1;
-                for (int iy = 0; iy < el->h; iy++) {
-                    for (int ix = 0; ix < el->w; ix++) {
-                        draw_pixel(ex + ix, ey + iy, pixels[iy * el->w + ix]);
-                    }
-                }
-
-                // 4. Ripristiniamo la RAM dell'App attualmente in esecuzione nello scheduler
-                if (current_pid > 0) page_directory[256] = ((uint32_t)process_table[current_pid].page_table) | 0x07;
-                else page_directory[256] = 0;
-                asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax"); // Flush TLB
-
-                // ==========================================
-                // FINE SEZIONE CRITICA
-                // Ripristiniamo gli interrupt esattamente come li avevamo trovati!
-                // ==========================================
-                asm volatile("push %0 \n popf" :: "r"(flags));
-            }
-        }
-    }
-}
-
-
-
-
-
-
-// ----------------------------------------------------------------------------
-// Menu Start (WIN_TYPE_START_MENU): fascia laterale in vetro Aqua verticale,
-// banner "III MILLENNIUM" e voci del menu con hover zigrinato.
-// ----------------------------------------------------------------------------
-// ============================================================================
-// MENU PRINCIPALE (si apre dal pulsante Main)
-// Un solo pannello di vetro: in testa il nome del sistema su una lastra del
-// display di vetro; a sinistra le applicazioni, con una ricerca che filtra
-// mentre si scrive; a destra le voci di sistema; in fondo il pulsante Exit.
-// Prende il posto del vecchio menu e del suo sottomenu Applications.
-//
-// Il menu non rientra nella memoria per finestra, quindi si arrangia da solo:
-// vetro, ombra e intestazione non cambiano finche' resta aperto, e si
-// disegnano una volta sola all'apertura per poi essere ricopiati. A ogni
-// fotogramma si ridisegna soltanto cio' che si muove: ricerca, elenco,
-// evidenziazione sotto il mouse e pulsante Exit.
-// ============================================================================
-#define SM_W          372
-#define SM_H          292
-#define SM_LIST_X     10                  // riquadro delle app, relativo al menu
-#define SM_LIST_Y     60
-#define SM_LIST_W     206
-#define SM_LIST_H     (SM_H - 60 - 54)
-#define SM_ROW_Y      (SM_LIST_Y + 34)    // prima riga dell'elenco
-#define SM_ROW_H      26
-#define SM_ROWS       5                   // righe visibili
-#define SM_SYS_X      226                 // colonna delle voci di sistema
-#define SM_EXIT_X     (SM_W - 110)
-#define SM_EXIT_Y     (SM_H - 38)
-#define SM_EXIT_W     98
-#define SM_EXIT_H     28
-#define SM_QUERY_MAX  20
-#define SM_SHADOW     8                   // estensione dell'ombra
-
-static uint32_t sm_exit_armed_until = 0;  // Exit chiede conferma per tre secondi
-static int sm_hits[TERM_MAX_ROWS];        // app che corrispondono alla ricerca
-
-// Voce premuta, in attesa del rilascio. Un valore >= 0 e' un'app (il suo
-// indice nell'elenco completo); i negativi sono le altre voci.
-#define SM_PRESS_NONE      (-1)
-#define SM_PRESS_TERMINAL  (-2)
-#define SM_PRESS_EXIT      (-3)
-static int sm_press = SM_PRESS_NONE;
-
-// Strato fisso del menu, ombra compresa, memorizzato all'apertura
-static uint32_t* sm_bg = 0;
-static int sm_bg_cap = 0;
-static int sm_bg_ok = 0;
-static int sm_bg_x, sm_bg_y, sm_bg_w, sm_bg_h;
-static uint32_t sm_bg_theme = 0;
-
-// ---- ricerca ---------------------------------------------------------------
-static char sm_lower(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
-
-// La ricerca trova il testo in qualunque punto del nome, senza badare alle
-// maiuscole: "lay" trova "player"
-static int sm_match(const char* name, const char* q) {
-    if (!q[0]) return 1;
-    for (int i = 0; name[i]; i++) {
-        int k = 0;
-        while (q[k] && name[i + k] && sm_lower(name[i + k]) == sm_lower(q[k])) k++;
-        if (!q[k]) return 1;
-    }
-    return 0;
-}
-
-static int sm_filter(window_t* win) {
-    int n = 0;
-    for (int i = 0; i < win->t_len && n < TERM_MAX_ROWS; i++)
-        if (sm_match(win->t_history[i], win->t_buffer)) sm_hits[n++] = i;
-    return n;
-}
-
-// Cosa c'e' sotto il puntatore: un'app, Terminal, Exit, oppure niente.
-// Lo usano il disegno, la pressione e il rilascio: la geometria sta qui una
-// volta sola, e i tre non possono mai trovarsi in disaccordo.
-static int sm_target_at(window_t* win, int mx, int my) {
-    int x = win->x, y = win->y;
-    int lx = x + SM_LIST_X, ly = y + SM_LIST_Y;
-
-    int n = sm_filter(win);
-    int row_w = SM_LIST_W - 8 - ((n > SM_ROWS) ? 14 : 0);
-    int list_top = y + SM_ROW_Y;
-    if (mx >= lx + 4 && mx < lx + 4 + row_w &&
-        my >= list_top && my < list_top + SM_ROWS * SM_ROW_H) {
-        int r = (my - list_top) / SM_ROW_H;
-        int in_row = (my - list_top - r * SM_ROW_H) < 24;   // non nello stacco fra due righe
-        if (in_row && win->t_scroll + r < n) return sm_hits[win->t_scroll + r];
-        return SM_PRESS_NONE;
-    }
-
-    int rx = x + SM_SYS_X, rw = SM_W - SM_SYS_X - 10;
-    if (mx >= rx && mx < rx + rw && my >= ly + 24 && my < ly + 48) return SM_PRESS_TERMINAL;
-
-    if (mx >= x + SM_EXIT_X && mx < x + SM_EXIT_X + SM_EXIT_W &&
-        my >= y + SM_EXIT_Y && my < y + SM_EXIT_Y + SM_EXIT_H) return SM_PRESS_EXIT;
-
-    return SM_PRESS_NONE;
-}
-
-// ---- disegno ---------------------------------------------------------------
-static int sm_isqrt(int n) {
-    if (n <= 0) return 0;
-    int x = n, y = (x + 1) / 2;
-    while (y < x) { x = y; y = (x + n / x) / 2; }
-    return x;
-}
-
-// Ombra morbida tutto attorno, un po' spostata in basso. Una sola passata:
-// l'intensita' cala con la distanza dal bordo arrotondato del pannello.
-// Sotto il pannello non serve, perche' il vetro la coprirebbe comunque.
-static void sm_shadow(int x, int y, int w, int h, int r) {
-    int oy = y + 4;                                   // l'ombra scende di 4 px
-    for (int py = oy - SM_SHADOW; py < oy + h + SM_SHADOW; py++) {
-        if (py < 0 || py >= fb_height) continue;
-        for (int px = x - SM_SHADOW; px < x + w + SM_SHADOW; px++) {
-            if (px < 0 || px >= fb_width) continue;
-            if (px >= x + r && px < x + w - r && py >= oy + r && py < oy + h - r) {
-                px = x + w - r - 1;                   // l'interno si salta
-                continue;
-            }
-            int ddx = 0, ddy = 0;
-            if (px < x + r)          ddx = x + r - px;
-            else if (px > x + w - 1 - r) ddx = px - (x + w - 1 - r);
-            if (py < oy + r)         ddy = oy + r - py;
-            else if (py > oy + h - 1 - r) ddy = py - (oy + h - 1 - r);
-
-            int d = (ddx && ddy) ? sm_isqrt(ddx * ddx + ddy * ddy) - r : ddx + ddy - r;
-            if (d < 0) d = 0;
-            if (d > SM_SHADOW) continue;
-            blend_pixel(px, py, 0xFF000000, (SM_SHADOW + 1 - d) * 3);
-        }
-    }
-}
-
-// Vetro smerigliato: lattiginoso, piu' denso in alto, con un riflesso lucido
-// e un filo scuro sul bordo. Gli angoli arrotondati si calcolano solo dove
-// servono: sui lati dritti la copertura e' semplicemente piena.
-static void sm_glass_panel(int x, int y, int w, int h, int r, int milk) {
-    int gr = (r > 2) ? r - 2 : 1;                    // raggio del riflesso
-    for (int py = y; py < y + h; py++) {
-        if (py < 0 || py >= fb_height) continue;
-        int dy = py - y;
-        int corner_row = (dy < r || dy >= h - r);
-        int a_milk = milk - 25 * dy / h;
-        int in_gloss = (dy >= 2 && dy < 24);
-        int ga = in_gloss ? 70 - 60 * (dy - 2) / 22 : 0;
-
-        for (int px = x; px < x + w; px++) {
-            if (px < 0 || px >= fb_width) continue;
-            int dx = px - x;
-            int corner = corner_row && (dx < r || dx >= w - r);
-
-            int c = corner ? rrect_coverage(px, py, x, y, w, h, r) : 255;
-            if (c <= 0) continue;
-            int in = corner ? rrect_coverage(px, py, x + 1, y + 1, w - 2, h - 2, r - 1)
-                            : ((dx == 0 || dx == w - 1 || dy == 0 || dy == h - 1) ? 0 : 255);
-
-            blend_pixel(px, py, 0xFFF4F7FB, a_milk * c / 255);
-
-            if (in_gloss) {
-                int g;
-                if (dx < gr + 3 || dx >= w - gr - 3) g = rrect_coverage(px, py, x + 2, y + 2, w - 4, 22, gr);
-                else g = 255;
-                if (g > 0) blend_pixel(px, py, 0xFFFFFFFF, ga * g / 255);
-            }
-            if (in < 255) blend_pixel(px, py, 0xFF5A6A80, (255 - in) * c / 255 * 150 / 255);
-        }
-    }
-}
-
-// Pulsante Aqua, disegnato con le stesse chiamate dei pulsanti delle app,
-// compreso lo stato premuto. body = 0 usa i colori del tema, come BUTTON_DEFAULT.
-static void sm_aqua(int x, int y, int w, int h, uint32_t body, const char* text, uint32_t fg, int pressed) {
-    uint32_t veil, rim, body_pressed;
-    if (body == 0) {
-        body         = active_theme.button_body;
-        body_pressed = active_theme.button_body_pressed;
-        veil         = active_theme.button_veil;
-        rim          = active_theme.button_rim;
-    } else {
-        body_pressed = gfx_derive_pressed(body);
-        veil         = gfx_derive_veil(body);
-        rim          = gfx_derive_rim(body);
-    }
-
-    uint32_t bg = body, light = 0xFFFFFFFF;
-    if (pressed) {
-        // Come nei pulsanti delle app: draw_button() rialza il corpo di 4/3
-        // quando il light non e' bianco, quindi si pre-scurisce di 3/4
-        bg = 0xFF000000
-            | ((((body_pressed >> 16) & 0xFF) * 3 / 4) << 16)
-            | ((((body_pressed >>  8) & 0xFF) * 3 / 4) <<  8)
-            |  ((  body_pressed        & 0xFF) * 3 / 4);
-        light = 0xFFC0C0C0;
-    }
-
-    gfx_style_aqua(veil, rim);
-    draw_button(x, y, w, h, bg, light, 0xFF575757);
-    draw_button_rays(x, y, w, h, RAYS_AUTO, pressed ? 55 : 70, active_theme.button_rays);
-    gfx_style_reset();
-
-    if (text) {
-        int tw = get_prop_string_width_bold(text);
-        int tx = x + w / 2 - tw / 2, ty = y + h / 2 - 10;
-        draw_prop_string_bold_shadow(text, tx, ty, 3, 0xFF000000, 24);
-        draw_prop_string_bold(text, tx, ty, fg);
-    }
-}
-
-// Una voce: sotto il mouse si accende la pillola Aqua del tema, e mentre e'
-// premuta si scurisce. Le voci non ancora disponibili restano grigie.
-static void sm_item(int x, int y, int w, int icon, const char* text, int hover, int enabled, int pressed) {
-    if (hover && enabled) sm_aqua(x, y, w, 24, 0, 0, 0, pressed);
-    draw_icon_16(icon, x + 8, y + 4);
-    draw_prop_string_bold(text, x + 32, y + 4, enabled ? 0xFF101418 : 0xFF8A8F96);
-}
-
-// Separatore inciso, che sfuma alle estremita'
-static void sm_separator(int x, int y, int w) {
-    for (int i = 0; i < w; i++) {
-        int e = (i < 20) ? i * 255 / 20 : (i > w - 20 ? (w - i) * 255 / 20 : 255);
-        blend_pixel(x + i, y,     0xFF7A8698, e * 110 / 255);
-        blend_pixel(x + i, y + 1, 0xFFFFFFFF, e * 200 / 255);
-    }
-}
-
-// Riquadro piatto: solo colore, senza ombre incise. Gli angoli appena
-// arrotondati si calcolano solo dove servono.
-#define SM_BOX_R 4
-static void sm_flat_box(int x, int y, int w, int h, uint32_t color) {
-    for (int py = y; py < y + h; py++) {
-        int corner_row = (py < y + SM_BOX_R || py >= y + h - SM_BOX_R);
-        for (int px = x; px < x + w; px++) {
-            int corner = corner_row && (px < x + SM_BOX_R || px >= x + w - SM_BOX_R);
-            int c = corner ? rrect_coverage(px, py, x, y, w, h, SM_BOX_R) : 255;
-            if (c > 0) blend_pixel(px, py, color, c);
-        }
-    }
-}
-
-static void sm_draw_static(int x, int y) {
-    sm_shadow(x, y, SM_W, SM_H, 10);
-    sm_glass_panel(x, y, SM_W, SM_H, 10, 225);
-
-    // Intestazione su una lastra del display di vetro
-    draw_glass_display(x + 10, y + 10, SM_W - 20, 40, 0xFF20404F);
-    draw_os_logo(x + 22, y + 22);
-    draw_prop_string_bold(" User", x + 48, y + 22, 0xFFE6F7FF);
-    draw_prop_string_bold("V 0.1", x + SM_W - 60, y + 22, 0xFF9FD4E8);
-
-    sm_flat_box(x + SM_LIST_X, y + SM_LIST_Y, SM_LIST_W, SM_LIST_H, 0xFFFFFFFF);
-    draw_prop_string_bold("Sistema", x + SM_SYS_X + 8, y + SM_LIST_Y + 2, 0xFF4A5566);
-    sm_separator(x + 10, y + SM_H - 46, SM_W - 20);
-}
-
-static void sm_draw_dynamic(window_t* win, int mouse_x, int mouse_y) {
-    int x = win->x, y = win->y;
-    int lx = x + SM_LIST_X, ly = y + SM_LIST_Y;
-
-    // --- Ricerca ---
-    draw_textfield(lx + 6, ly + 6, SM_LIST_W - 12, 22, 0xFFFFFFFF);
-    int caret_x = lx + 13;
-    if (win->t_buffer[0]) {
-        draw_prop_string(win->t_buffer, lx + 14, ly + 9, 0xFF101418);
-        caret_x = lx + 14 + get_prop_string_width(win->t_buffer) + 1;
-    } else {
-        draw_prop_string("Cerca...", lx + 14, ly + 9, 0xFF9AA2AC);
-    }
-    if (blink_counter < 50) draw_rect(caret_x, ly + 10, 1, 14, 0xFF101418);
-
-    // Cosa c'e' sotto il puntatore, e se e' la stessa voce che si sta premendo
-    int under = sm_target_at(win, mouse_x, mouse_y);
-    int down  = (sm_press != SM_PRESS_NONE && sm_press == under);
-
-    // --- Elenco delle app, filtrato dalla ricerca ---
-    int n = sm_filter(win);
-    int max_scroll = (n > SM_ROWS) ? n - SM_ROWS : 0;
-    if (win->t_scroll > max_scroll) win->t_scroll = max_scroll;
-    if (win->t_scroll < 0) win->t_scroll = 0;
-    int has_sb = (n > SM_ROWS);
-    int row_w = SM_LIST_W - 8 - (has_sb ? 14 : 0);
-
-    if (n == 0) {
-        draw_prop_string_bold(win->t_len ? "Nessuna app trovata" : "Nessuna app installata",
-                              lx + 12, y + SM_ROW_Y + 4, 0xFF8A8F96);
-    }
-    for (int r = 0; r < SM_ROWS && win->t_scroll + r < n; r++) {
-        int idx = sm_hits[win->t_scroll + r];
-        int ry = y + SM_ROW_Y + r * SM_ROW_H;
-        sm_item(lx + 4, ry, row_w, 3, win->t_history[idx], under == idx, 1, down && under == idx);
-    }
-
-    // Barra di scorrimento, solo se le app non ci stanno tutte
-    if (has_sb) {
-        int sx = lx + SM_LIST_W - 14, sy = y + SM_ROW_Y, sh = SM_ROWS * SM_ROW_H - 2;
-        draw_rect(sx, sy, 8, sh, 0xFFE0E0E0);
-        int th = sh * SM_ROWS / n;
-        if (th < 12) th = 12;
-        int tyy = sy + (sh - th) * win->t_scroll / max_scroll;
-        draw_rect(sx + 1, tyy, 6, th, 0xFF909090);
-    }
-
-    // --- Voci di sistema ---
-    int rx = x + SM_SYS_X, rw = SM_W - SM_SYS_X - 10;
-    sm_item(rx, ly + 24, rw, 1, "Terminal", under == SM_PRESS_TERMINAL, 1,
-            down && under == SM_PRESS_TERMINAL);
-    sm_item(rx, ly + 50, rw, 2, "File Manager", 0, 0, 0);
-    sm_item(rx, ly + 76, rw, 4, "Settings", 0, 0, 0);
-
-    // --- Exit, grigio: al primo clic chiede conferma ---
-    int armed = (system_ticks < sm_exit_armed_until);
-    sm_aqua(x + SM_EXIT_X, y + SM_EXIT_Y, SM_EXIT_W, SM_EXIT_H, 0xFFB9BDC4,
-            armed ? "Confirm" : "Exit", 0xFF101418, down && under == SM_PRESS_EXIT);
-}
-
-static uint32_t sm_theme_hash(void) {
-    const uint8_t* p = (const uint8_t*)&active_theme;
-    uint32_t h = 2166136261u;
-    for (unsigned i = 0; i < sizeof(active_theme); i++) { h ^= p[i]; h *= 16777619u; }
-    return h;
-}
-
-static void render_start_menu(window_t* win, int mouse_x, int mouse_y) {
-    // Zona dello strato fisso: il menu piu' la sua ombra, tagliata dallo schermo
-    int bx = win->x - SM_SHADOW - 2, by = win->y - SM_SHADOW + 2;
-    int bw = win->w + 2 * (SM_SHADOW + 2), bh = win->h + 2 * SM_SHADOW + 4;
-    if (bx < 0) { bw += bx; bx = 0; }
-    if (by < 0) { bh += by; by = 0; }
-    if (bx + bw > fb_width)  bw = fb_width - bx;
-    if (by + bh > fb_height) bh = fb_height - by;
-
-    uint32_t th = sm_theme_hash();
-    int valid = sm_bg_ok && sm_bg_x == bx && sm_bg_y == by &&
-                sm_bg_w == bw && sm_bg_h == bh && sm_bg_theme == th;
-
-    if (valid) {
-        for (int r = 0; r < bh; r++) {
-            uint32_t* dst = &backbuffer[(by + r) * fb_width + bx];
-            uint32_t* src = &sm_bg[r * bw];
-            for (int c = 0; c < bw; c++) dst[c] = src[c];
-        }
-    } else {
-        sm_draw_static(win->x, win->y);
-        // Si memorizza PRIMA di aggiungere cio' che si muove
-        if (bw * bh > sm_bg_cap) {
-            if (sm_bg) kfree(sm_bg);
-            sm_bg = (uint32_t*)kmalloc((size_t)bw * bh * 4);
-            sm_bg_cap = sm_bg ? bw * bh : 0;
-        }
-        if (sm_bg) {
-            for (int r = 0; r < bh; r++) {
-                uint32_t* src = &backbuffer[(by + r) * fb_width + bx];
-                uint32_t* dst = &sm_bg[r * bw];
-                for (int c = 0; c < bw; c++) dst[c] = src[c];
-            }
-            sm_bg_ok = 1;
-            sm_bg_x = bx; sm_bg_y = by; sm_bg_w = bw; sm_bg_h = bh;
-            sm_bg_theme = th;
-        }
-    }
-
-    sm_draw_dynamic(win, mouse_x, mouse_y);
-}
-
-// ----------------------------------------------------------------------------
-// Menu applicazioni (WIN_TYPE_APP_MENU): barra di ricerca, lista scorrevole
-// con hover zigrinato e scrollbar.
-// ----------------------------------------------------------------------------
-static void render_app_menu(window_t* win, int mouse_x, int mouse_y) {
-    // Sfondo sottomenu (Nuovo stile Aqua Rounded)
-    uint32_t bg_color = 0xFFE1E1E1;
-    uint32_t light = 0xFFFFFFFF;
-    uint32_t shadow = 0xFF808080;
-    uint32_t dark = 0xFF000000;
-
-    // 1. Sfondo e Bordi Arrotondati
-    draw_rect(win->x + 2, win->y + 2, win->w - 4, win->h - 4, bg_color);
-    draw_rect(win->x + 4, win->y, win->w - 8, 1, light);
-    draw_rect(win->x, win->y + 4, 1, win->h - 8, light);
-    draw_rect(win->x + 4, win->y + win->h - 1, win->w - 8, 1, dark);
-    draw_rect(win->x + win->w - 1, win->y + 4, 1, win->h - 8, dark);
-
-    draw_rect(win->x + 4, win->y + 1, win->w - 8, 1, light);
-    draw_rect(win->x + 1, win->y + 4, 1, win->h - 8, light);
-    draw_rect(win->x + 4, win->y + win->h - 2, win->w - 8, 1, shadow);
-    draw_rect(win->x + win->w - 2, win->y + 4, 1, win->h - 8, shadow);
-
-    // 2. Angoli
-    draw_pixel(win->x + 2, win->y + 1, light); draw_pixel(win->x + 3, win->y + 1, light);
-    draw_pixel(win->x + 1, win->y + 2, light); draw_pixel(win->x + 1, win->y + 3, light);
-    draw_pixel(win->x + win->w - 3, win->y + 1, light); draw_pixel(win->x + win->w - 2, win->y + 2, dark);
-    draw_pixel(win->x + 1, win->y + win->h - 3, light); draw_pixel(win->x + 2, win->y + win->h - 2, dark);
-    draw_pixel(win->x + win->w - 2, win->y + win->h - 3, dark); draw_pixel(win->x + win->w - 3, win->y + win->h - 2, dark);
-
-    // --- BARRA DI RICERCA ---
-    draw_textfield(win->x + 6, win->y + 6, win->w - 12, 24, 0xFFFFFFFF);
-    draw_prop_string("Cerca app...", win->x + 12, win->y + 10, 0xFF808080);
-    draw_icon_16(6, win->x + win->w - 26, win->y + 10);
-
-    // --- LISTA APPLICAZIONI ---
-    int list_start_y = win->y + 34; int item_height = 22;
-    int visible_items = (win->h - 38) / item_height;
-    int total_items = win->t_len;
-
-    for (int i = 0; i < visible_items; i++) {
-        int item_idx = win->t_scroll + i;
-        if (item_idx >= total_items) break;
-        int item_y = list_start_y + (i * item_height);
-
-        // EFFETTO HOVER MAGIC (ZIGRINATO TONO SU TONO) - Tematizzato Indipendente
-        if (mouse_x >= win->x + 4 && mouse_x <= win->x + win->w - 24 && mouse_y >= item_y && mouse_y < item_y + item_height) {
-            draw_rect(win->x + 4, item_y, win->w - 28, item_height, active_theme.menu_hover_bg);
-            for (int ly = item_y + 1; ly < item_y + item_height; ly += 3) {
-                draw_rect(win->x + 4, ly, win->w - 28, 1, active_theme.menu_hover_lines);
-            }
-            draw_prop_string_bold(win->t_history[item_idx], win->x + 12, item_y + 3, 0xFF000000); // Testo Nero
-        } else {
-            draw_prop_string_bold(win->t_history[item_idx], win->x + 12, item_y + 3, 0xFF000000);
-        }
-        draw_rect(win->x + 6, item_y + item_height - 1, win->w - 32, 1, 0xFFC0C0C0);
-    }
-
-    // --- SCROLLBAR ---
-    int sb_x = win->x + win->w - 22;
-    draw_rect(sb_x, list_start_y, 18, win->h - 38, 0xFF808080);
-    if (total_items > visible_items) {
-        int thmb_h = (visible_items * (win->h - 38)) / total_items;
-        int y_off = (win->t_scroll * ((win->h - 38) - thmb_h)) / (total_items - visible_items);
-        draw_button(sb_x + 2, list_start_y + y_off, 14, thmb_h, 0xFFC0C0C0, 0xFFFFFFFF, 0xFF000000);
-    }
-}
-
-
-// ----------------------------------------------------------------------------
-// Segni in stile disegno tecnico attorno al pulsante Main.
-// L'idea e' la tavola da disegno: le linee di costruzione si incrociano agli
-// angoli e sporgono oltre la figura, perche' il disegnatore le traccia prima
-// della forma e non le cancella. E' proprio quella sbavatura a raccontare che
-// l'oggetto e' stato costruito, invece che semplicemente disegnato.
-// ----------------------------------------------------------------------------
-static void draw_tech_marks(int fx0, int fy0, int fx1, int fy1, int ax, int ay) {
-    const uint32_t ink = 0xFF000000;
-    const int OVER_H = 6;    // sporgenza dei lati orizzontali
-    const int OVER_V = 6;    // sporgenza dei lati verticali
-    const int SUN_R  = 8;    // raggio da cui l'asse si stacca dal disco
-
-    int fw = (fx1 - fx0) + 1;
-    int fh = (fy1 - fy0) + 1;
-
-    // Riquadro: ogni lato oltrepassa l'angolo, cosi' i tratti si incrociano
-    draw_rect(fx0 - OVER_H, fy0, fw + OVER_H * 2, 1, ink);
-    draw_rect(fx0 - OVER_H, fy1, fw + OVER_H * 2, 1, ink);
-    draw_rect(fx0, fy0 - OVER_V, 1, fh + OVER_V * 2, ink);
-    draw_rect(fx1, fy0 - OVER_V, 1, fh + OVER_V * 2, ink);
-
-    // Asse di simmetria del logo: si interrompe sul disco invece di
-    // attraversarlo, e sporge oltre il riquadro come una linea di riporto.
-    int top_y = fy0 - OVER_V;
-    int bot_y = fy1 + OVER_V;
-    if (ay - SUN_R > top_y) draw_rect(ax, top_y, 1, (ay - SUN_R) - top_y, ink);
-    if (bot_y > ay + SUN_R) draw_rect(ax, ay + SUN_R, 1, bot_y - (ay + SUN_R), ink);
-
-    // Due riferimenti di quota che scendono dal lato inferiore
-    draw_rect(fx0 + 9, fy1 + 2, 1, 3, ink);
-    draw_rect(fx1 - 9, fy1 + 2, 1, 3, ink);
-}
-
-
-// ----------------------------------------------------------------------------
-// Mensola del testo. Un sostegno verticale sale dal bordo dello schermo,
-// attraversa la sorgente dei raggi e regge il ripiano su cui la scritta
-// appoggia. Ripiano e sostegno sono profili grigi con l'anima chiara al
-// centro: lo stesso linguaggio delle cornici tecniche del pulsante Main, ma
-// in volume invece che a filo.
-// Il fondo bianco si dissolve verso l'alto E ai lati, altrimenti un rettangolo
-// pieno largo quanto il pulsante spegnerebbe il ventaglio di luce.
-// ----------------------------------------------------------------------------
-static void draw_text_shelf(int bx, int by, int bw) {
-    const uint32_t edge = 0xFF6E6E6E;    // grigio dei bordi del profilo
-    const uint32_t core = 0xFFC8C8C8;    // grigio chiaro dell'anima
-    const int TH     = 3;                // spessore dei profili
-    const int FADE_Y = 9;                // dissolvenza verso l'alto
-    const int FADE_X = 14;               // dissolvenza ai fianchi
-
-    if (bw < 8) return;
-
-    // Quota del ripiano, allineata in alto al rettangolo bianco del Main.
-    // Se la barra e' ancorata in basso resta comunque dentro lo schermo.
-    int uy = by + 22;
-    if (uy + TH > fb_height) uy = fb_height - TH;
-
-    // La mensola si calcola per prima: i suoi estremi sono anche i limiti
-    // entro cui il fondo bianco deve nascere e spegnersi.
-    int sx0 = bx + FADE_X - 4;
-    int sx1 = bx + bw - 1 - (FADE_X - 4);
-    if (sx1 - sx0 < 6) { sx0 = bx + 1; sx1 = bx + bw - 2; }   // pulsanti stretti
-    if (sx1 - sx0 < 2) return;
-    int sw = sx1 - sx0 + 1;
-
-    // Fondo bianco sotto la scritta, contenuto nella larghezza del ripiano
-    int ry0 = by - 1;
-    for (int py = ry0; py < uy; py++) {
-        int rv = (py - ry0 >= FADE_Y) ? 255 : (py - ry0) * 255 / FADE_Y;
-        int av = smooth255(rv);
-        if (av <= 0) continue;
-
-        for (int px = sx0; px <= sx1; px++) {
-            int dl = px - sx0;
-            int dr = sx1 - px;
-            int hf = (dl < dr) ? dl : dr;
-            int ah = smooth255((hf >= FADE_X) ? 255 : hf * 255 / FADE_X);
-            if (ah <= 0) continue;
-
-            blend_pixel(px, py, 0xFFFFFFFF, av * ah / 255);
-        }
-    }
-
-    draw_rect(sx0 + 1, uy,     sw - 2, 1, edge);
-    draw_rect(sx0 + 1, uy + 1, sw - 2, 1, core);
-    draw_rect(sx0 + 1, uy + 2, sw - 2, 1, edge);
-
-    // Testate: un pixel pieno al centro e due mezzi toni sopra e sotto. Su un
-    // profilo alto tre pixel e' tutto cio' che serve per smussare l'angolo, e
-    // chiude anche i fianchi che prima restavano tagliati sul grigio chiaro.
-    draw_pixel(sx0, uy + 1, edge);
-    draw_pixel(sx1, uy + 1, edge);
-    blend_pixel(sx0, uy,     edge, 115);
-    blend_pixel(sx0, uy + 2, edge, 115);
-    blend_pixel(sx1, uy,     edge, 115);
-    blend_pixel(sx1, uy + 2, edge, 115);
-
-    // Gambo: i fianchi partono sotto il ripiano, mentre l'anima chiara risale
-    // fino a quella del ripiano. Cosi' i due grigi chiari si saldano invece di
-    // restare divisi dal bordo inferiore, e il sostegno sembra un pezzo solo.
-    int cx = bx + bw / 2;
-    int vy = uy + TH;
-    if (fb_height > vy) {
-        draw_rect(cx - 1, vy, 1, fb_height - vy, edge);
-        draw_rect(cx + 1, vy, 1, fb_height - vy, edge);
-        draw_rect(cx,     uy + 1, 1, fb_height - (uy + 1), core);
-    }
-}
-
-// ----------------------------------------------------------------------------
-// Media di un rettangolo del backbuffer: e' cio' che una superficie riflettente
-// "vede" in quella direzione. Va chiamato PRIMA di disegnarci sopra, altrimenti
-// si campionerebbe se stessi e il colore si avvolgerebbe su se' stesso.
-// ----------------------------------------------------------------------------
-static void sample_ambient(int x, int y, int w, int h, int* r, int* g, int* b) {
-    int sr = 0, sg = 0, sb = 0, n = 0;
-
-    for (int py = y; py < y + h; py++) {
-        if (py < 0 || py >= fb_height) continue;
-        for (int px = x; px < x + w; px++) {
-            if (px < 0 || px >= fb_width) continue;
-            uint32_t c = backbuffer[py * fb_width + px];
-            sr += (c >> 16) & 0xFF;
-            sg += (c >> 8) & 0xFF;
-            sb += c & 0xFF;
-            n++;
-        }
-    }
-    if (n == 0) { *r = 200; *g = 200; *b = 200; return; }
-    *r = sr / n; *g = sg / n; *b = sb / n;
-}
-// ----------------------------------------------------------------------------
-// Sagoma della visiera: spalle superiori appena raccordate e fondo a mezza
-// ellisse. Serve una forma dedicata perche' un rettangolo arrotondato, per
-// quanto tondo agli angoli, ha comunque il bordo inferiore dritto al centro.
-// Supercampionata 4x4 come il resto dell'interfaccia; solo interi.
-// ----------------------------------------------------------------------------
-// split_y: riga in cui il rettangolo cede all'arco. E' un parametro a se'
-// perche' altrimenti dipenderebbe dall'altezza, e allungare la maschera verso
-// l'alto ne cambierebbe anche il mento.
-static int visor_cov(int px, int py, int x, int y, int w, int h, int split_y) {
-    int x0 = x * 8, x1 = (x + w) * 8;
-    int y0 = y * 8;
-    int cx8 = x0 + w * 4;
-    int rx  = w * 4;                    // semilarghezza
-    int topr = 24;                      // raccordo delle spalle: 3 px
-    int split = split_y * 8;            // dove il rettangolo cede all'arco
-    int ryb = (y + h) * 8 - split;      // semiasse verticale dell'arco
-    if (rx < 1 || ryb < 1) return 0;
-
-    int hits = 0;
-    for (int sy = 0; sy < 4; sy++) {
-        int fy = py * 8 + sy * 2 + 1;
-        if (fy < y0) continue;
-
-        for (int sx = 0; sx < 4; sx++) {
-            int fx = px * 8 + sx * 2 + 1;
-            if (fx < x0 || fx > x1) continue;
-
-            if (fy <= split) {
-                // Parte alta: rettangolo con le due spalle raccordate
-                int dy = fy - (y0 + topr);
-                if (dy < 0) {
-                    int dl = fx - (x0 + topr);
-                    int dr = fx - (x1 - topr);
-                    if (dl < 0) { if (dl * dl + dy * dy > topr * topr) continue; }
-                    else if (dr > 0) { if (dr * dr + dy * dy > topr * topr) continue; }
-                }
-                hits++;
-            } else {
-                // Parte bassa: quarto di ellisse, cosi' il mento e' curvo
-                long a = (long)(fx - cx8) * ryb;
-                long b = (long)(fy - split) * rx;
-                long rr = (long)rx * ryb;
-                if (a * a + b * b > rr * rr) continue;
-                hits++;
-            }
-        }
-    }
-    return hits * 255 / 16;
-}
-
-void draw_mascot(int bx2, int by2);
-static void draw_tray(int cx, int base, uint32_t fill, uint32_t rim);
-static void draw_tray_particles(int cx, int base, int seed);
-
-
-// ============================================================================
-// MEMORIA DELLA TASKBAR
-// Stesso principio delle finestre, con due differenze. Il vetro e' traslucido,
-// quindi la firma include anche lo sfondo che gli sta dietro. E il mouse conta
-// solo quando e' sopra la barra: e' li' che stanno Main e Info.
-// Restano vivi a ogni fotogramma solo particelle e mascotte di casa.
-// ============================================================================
-#define TB_CACHE_ROWS 64
-static uint32_t* tb_cache = 0;
-static int      tb_cache_ok = 0;
-static uint32_t tb_cache_sig = 0;
-static int      tb_cx = 0, tb_cy = 0, tb_cw = 0, tb_ch = 0;
-
-// Definite piu' sotto, insieme alla memoria delle finestre
-static uint32_t sig_u32(uint32_t h, uint32_t v);
-static uint32_t sig_bytes(uint32_t h, const void* p, int n);
-
-static uint32_t taskbar_signature(int x, int y, int w, int h,
-                                  int mouse_x, int mouse_y, int is_clicking) {
-    uint32_t s = 2166136261u;
-    s = sig_u32(s, (uint32_t)x);
-    s = sig_u32(s, (uint32_t)y);
-    s = sig_u32(s, (uint32_t)w);
-    s = sig_u32(s, (uint32_t)h);
-    s = sig_u32(s, (uint32_t)taskbar_y_offset);
-
-    // Cio' che sta dietro il vetro, letto PRIMA di disegnare la barra
-    for (int r = 0; r < h; r++) {
-        const uint32_t* row = &backbuffer[(y + r) * fb_width + x];
-        for (int c = 0; c < w; c++) s = sig_u32(s, row[c]);
-    }
-
-    // Pulsanti delle applicazioni: quali ci sono, come si chiamano, chi e' attivo
-    for (int i = 0; i < MAX_WINDOWS; i++) {
-        s = sig_u32(s, (uint32_t)windows[i].active);
-        if (!windows[i].active) continue;
-        s = sig_u32(s, (uint32_t)windows[i].is_minimized);
-        s = sig_u32(s, (uint32_t)windows[i].type);
-        s = sig_bytes(s, windows[i].title, sizeof(windows[i].title));
-    }
-    s = sig_u32(s, (uint32_t)global_active_win);
-
-    // Orologio: la barra si ridisegna una volta al secondo
-    s = sig_u32(s, rtc_hour);
-    s = sig_u32(s, rtc_minute);
-    s = sig_u32(s, rtc_second);
-
-    s = sig_bytes(s, &active_theme, sizeof(active_theme));
-
-    // Il mouse conta solo sopra la barra: altrove non la tocca
-    if (mouse_x >= x && mouse_x < x + w && mouse_y >= y && mouse_y < y + h) {
-        s = sig_u32(s, (uint32_t)mouse_x);
-        s = sig_u32(s, (uint32_t)mouse_y);
-        s = sig_u32(s, (uint32_t)is_clicking);
-    }
-    return s;
-}
-
-// Cio' che resta vivo sopra la barra: particelle e mascotte di casa.
-// Anche il ritorno a casa della mascotte sta qui, perche' deve avvenire a ogni
-// fotogramma, compresi quelli in cui la barra viene solo ricopiata.
-static void taskbar_live_layer(void) {
-    if (mascot_host >= 0 &&
-        (mascot_host >= MAX_WINDOWS || !windows[mascot_host].active))
-        mascot_host = -1;
-
-    draw_tray_particles(home_tray_cx, home_tray_base, 0);
-
-    if (mascot_where() == 1 && !mascot_drag)
-        draw_mascot(mascot_home_x, mascot_home_y);
-}
-
-
-// ----------------------------------------------------------------------------
-// Taskbar animata: sfondo, pulsante Main, orologio analogico, tasto Info,
-// bottoni delle app e separatore con simbolo dell'integrale.
-// ----------------------------------------------------------------------------
-static void render_taskbar(int mouse_x, int mouse_y, int is_clicking) {
-    int tb_y = taskbar_content_y();
-
-    // 1. Calcolo Dinamico del Target di Larghezza
-    int max_tb_w = fb_width - 20; // Dimensione massima (larga quasi tutto lo schermo)
-    int min_tb_w = 220;           // Dimensione minima di avvio (Menu + Info + Orologio)
-    
-    int valid_wins[MAX_WINDOWS];
-    int valid_count = get_taskbar_windows(valid_wins);
-    
-    // Ogni applicazione aperta aggiunge 165 pixel di respiro alla barra
-    taskbar_target_w = min_tb_w + (valid_count * 165);
-    if (taskbar_target_w > max_tb_w) taskbar_target_w = max_tb_w;
-
-    // 2. Geometria Attuale della Barra (in base allo step di animazione)
-    int tb_w = taskbar_w;
-    int tb_x = (fb_width - tb_w) / 2; // Centratura orizzontale perfetta e automatica
-
-
-    // --- MEMORIA DELLA TASKBAR: se nulla e' cambiato, si ricopia e basta ---
-    // La zona parte 6px sopra il vetro: da ancorata, raggi e segni tecnici
-    // salgono di qualche pixel oltre il suo bordo.
-    int trx0 = tb_x - 8, trx1 = tb_x + tb_w + 8;
-    int try0 = taskbar_panel_top() - 6, try1 = fb_height;
-    if (trx0 < 0) trx0 = 0;
-    if (trx1 > fb_width) trx1 = fb_width;
-    if (try0 < 0) try0 = 0;
-    int trw = trx1 - trx0, trh = try1 - try0;
-
-    int tb_use_cache = (trw > 0 && trh > 0 && trh <= TB_CACHE_ROWS);
-    if (tb_use_cache && !tb_cache)
-        tb_cache = (uint32_t*)kmalloc((size_t)fb_width * TB_CACHE_ROWS * 4);
-    if (!tb_cache) tb_use_cache = 0;
-
-    uint32_t tsig = 0;
-    if (tb_use_cache) {
-        tsig = taskbar_signature(trx0, try0, trw, trh, mouse_x, mouse_y, is_clicking);
-        if (tb_cache_ok && tb_cache_sig == tsig &&
-            tb_cx == trx0 && tb_cy == try0 && tb_cw == trw && tb_ch == trh) {
-            for (int r = 0; r < trh; r++) {
-                uint32_t* dst = &backbuffer[(try0 + r) * fb_width + trx0];
-                uint32_t* src = &tb_cache[r * trw];
-                for (int c = 0; c < trw; c++) dst[c] = src[c];
-            }
-            taskbar_live_layer();
-            return;
-        }
-    }
-
-    // Pannello in vetro: parte 3px sopra gli elementi e arriva al bordo
-    // inferiore dello schermo, sotto il punto dove finiva la vecchia barra.
-    draw_glass_panel(tb_x, taskbar_panel_top(), tb_w, taskbar_panel_h(), active_theme.taskbar_glow);
-    // ========================================================================
-    // PULSANTE MENU: FASCIO DI LUCE (Ancorato al bordo sinistro dinamico)
-    // ========================================================================
-    //uint32_t bg_current = active_theme.desktop_bg;    // Tematizzato: Sfuma nel colore del desktop
-    uint32_t neon_base  = active_theme.primary_color; // Tematizzato: Colore del fascio al click
-    uint32_t beam_white = 0xFFFFFFFF; 
-    
-    int start_x = tb_x + 7; // Segue fedelmente l'espansione sinistra della barra!
-    int start_w = 80;
-
-    int is_pressed = (mouse_x >= start_x && mouse_x <= start_x + start_w && mouse_y >= tb_y && mouse_y <= tb_y + 26 && is_clicking);
-    uint32_t current_mid_color = is_pressed ? neon_base : beam_white;
-
-    // Alone del pulsante Main: sfuma in modo omogeneo su tutti e quattro i lati.
-    // L'attenuazione orizzontale e verticale si MOLTIPLICANO invece di prendere
-    // la minore: cosi' agli angoli non si formano le pieghe diagonali che
-    // tradirebbero un alone rettangolare.
-    int bm_x = start_x,  bm_w = start_w;
-    int bm_y = tb_y - 1, bm_h = 30;
-    const int FEATHER = 8;
-
-    for (int py = bm_y; py < bm_y + bm_h; py++) {
-        int dt = py - bm_y;
-        int db = (bm_y + bm_h - 1) - py;
-        int vf = (dt < db) ? dt : db;
-        int av = smooth255((vf >= FEATHER) ? 255 : vf * 255 / FEATHER);
-        if (av <= 0) continue;
-
-        for (int px = bm_x; px < bm_x + bm_w; px++) {
-            int dl = px - bm_x;
-            int dr = (bm_x + bm_w - 1) - px;
-            int hf = (dl < dr) ? dl : dr;
-            int ah = smooth255((hf >= FEATHER) ? 255 : hf * 255 / FEATHER);
-            if (ah <= 0) continue;
-
-            int a = ah * av / 255;
-            blend_pixel(px, py, beam_white, a * 235 / 255);
-            if (is_pressed) blend_pixel(px, py, current_mid_color, a * 110 / 255);
-        }
-    }
-
-    // --- CENTRATURA PERFETTA LOGO E TESTO "Main" ---
-    int main_str_w = get_prop_string_width_bold("Main");
-    int combined_w = 24 + 5 + main_str_w; 
-    int content_start_x = start_x + (start_w - combined_w) / 2;
-
-
-    // Segni di costruzione attorno all'alone. L'asse verticale cade sul centro
-    // del disco del logo, che sta a meta' fra due colonne: da qui il +15.
-    draw_tech_marks(bm_x + 5, bm_y + 4, bm_x + bm_w - 6, bm_y + bm_h - 5, content_start_x + 15, tb_y + 13);
-
-    draw_os_logo(content_start_x, tb_y + 6); 
-    draw_prop_string_bold("Main", content_start_x + 29, tb_y + 5, 0xFF000000);
-
-    // ========================================================================
-    // OROLOGIO ANALOGICO E INFO (Ancorati a destra, Layout Rettangolare)
-    // ========================================================================
-    read_rtc();
-    static const int clk_dx[60] = {
-        0, 104, 207, 309, 406, 500, 587, 669, 743, 809, 866, 913, 951, 978, 994,
-        1000, 994, 978, 951, 913, 866, 809, 743, 669, 587, 500, 406, 309, 207, 104,
-        0, -104, -207, -309, -406, -500, -587, -669, -743, -809, -866, -913, -951, -978, -994,
-        -1000, -994, -978, -951, -913, -866, -809, -743, -669, -587, -500, -406, -309, -207, -104
-    };
-    static const int clk_dy[60] = {
-        -1000, -994, -978, -951, -913, -866, -809, -743, -669, -587, -500, -406, -309, -207, -104,
-        0, 104, 207, 309, 406, 500, 587, 669, 743, 809, 866, 913, 951, 978, 994,
-        1000, 994, 978, 951, 913, 866, 809, 743, 669, 587, 500, 406, 309, 207, 104,
-        0, -104, -207, -309, -406, -500, -587, -669, -743, -809, -866, -913, -951, -978, -994
-    };
-
-    // L'orologio mantiene l'ingombro di 26x26 pixel, posizionato a 33px dal margine destro
-    int clock_w = 26;
-    int clock_h = 26;
-    int clock_x = (tb_x + tb_w) - 33; 
-    int clock_y = tb_y;          
-    int cx = clock_x + 13; // Centro per le lancette      
-    int cy = clock_y + 13;       
-
-    // 1. Sfondo Orologio: Bordo nero esterno perfettametne squadrato e interno bianco
-    draw_rect(clock_x, clock_y, clock_w, clock_h, 0xFF000000);
-    draw_rect(clock_x + 1, clock_y + 1, clock_w - 2, clock_h - 2, 0xFFFFFFFF);
-
-    // Calcolo e Disegno Lancette (Invariato)
-    int s_idx = rtc_second % 60;
-    int m_idx = rtc_minute % 60;
-    int h_idx = ((rtc_hour % 12) * 5) + (rtc_minute / 12); 
-
-    for (int l = 0; l <= 6; l++) {
-        int hx = cx + (clk_dx[h_idx] * l) / 1000; int hy = cy + (clk_dy[h_idx] * l) / 1000;
-        draw_pixel(hx, hy, 0xFF000000); draw_pixel(hx + 1, hy, 0xFF000000); 
-        draw_pixel(hx, hy + 1, 0xFF000000); draw_pixel(hx + 1, hy + 1, 0xFF000000);
-    }
-    for (int l = 0; l <= 10; l++) {
-        int mx = cx + (clk_dx[m_idx] * l) / 1000; int my = cy + (clk_dy[m_idx] * l) / 1000;
-        draw_pixel(mx, my, 0xFF000000); if (l < 6) draw_pixel(mx + 1, my, 0xFF000000); 
-    }
-    for (int l = 0; l <= 12; l++) {
-        int sx = cx + (clk_dx[s_idx] * l) / 1000; int sy = cy + (clk_dy[s_idx] * l) / 1000;
-        draw_pixel(sx, sy, 0xFFFF0000); 
-    }
-    draw_pixel(cx, cy, 0xFFFF0000); draw_pixel(cx + 1, cy, 0xFFFF0000);
-
-    // ========================================================================
-    // PULSANTE "INFO" (Gemello Rettangolare a sinistra dell'orologio)
-    // ========================================================================
-    int info_w = 26;
-    int info_h = 26;
-    int info_x = clock_x - info_w - 10; 
-    int info_y = tb_y;
-    int icx = info_x + 13; // Centro per la 'i'
-    int icy = info_y + 13; 
-
-    // Hitbox e Colore Dinamico
-    uint32_t info_bg = 0xFF0066CC; 
-    if (mouse_x >= info_x && mouse_x <= info_x + info_w && mouse_y >= info_y && mouse_y <= info_y + info_h && is_clicking) {
-        info_bg = 0xFF004499; 
-    }
-    
-    // Sfondo Info: Bordo nero squadrato e interno blu dinamico
-    draw_rect(info_x, info_y, info_w, info_h, 0xFF000000);
-    draw_rect(info_x + 1, info_y + 1, info_w - 2, info_h - 2, info_bg);
-
-    // Disegno della 'i' corsiva bianca (perfettamente centrata)
-    draw_rect(icx + 2, icy - 6, 2, 2, 0xFFFFFFFF); 
-    draw_rect(icx + 1, icy - 2, 2, 2, 0xFFFFFFFF);
-    draw_rect(icx + 0, icy + 0, 2, 2, 0xFFFFFFFF);
-    draw_rect(icx - 1, icy + 2, 2, 2, 0xFFFFFFFF);
-    draw_rect(icx - 2, icy + 4, 2, 3, 0xFFFFFFFF);
-
-    // ========================================================================
-    // AREA PULSANTI DELLE APP (Adattiva con Centratura e Separatore)
-    // ========================================================================
-    int tb_start_x = start_x + start_w + 8; // Inizia subito dopo il Menu
-    
-    // AGGIORNAMENTO: L'area per i bottoni termina prima del limite massimo del separatore!
-    // (info_x - 15 è il centro del separatore, togliamo altri 12px per non toccarne il bordo)
-    int tb_end_x = (info_x - 15) - 12;      
-    int tb_area_w = tb_end_x - tb_start_x;
-
-    int actual_btn_w_calc = 0;
-
-    if (valid_count > 0 && tb_area_w > 10) {
-        int btn_w = tb_area_w / valid_count;
-        if (btn_w > 160) btn_w = 160; 
-        actual_btn_w_calc = btn_w;
-        
-        for(int i = 0; i < valid_count; i++) {
-            int w_id = valid_wins[i];
-            int bx = tb_start_x + (i * btn_w);
-            int by = tb_y; 
-            
-            if (btn_w > 30) {
-                int is_active_win = (global_active_win == w_id && !windows[w_id].is_minimized);
-                
-                
-
-            
-
-                // Centratura dinamica Icona e Testo
-                int actual_btn_w = btn_w - 4;
-                int max_text_px = actual_btn_w - 16;  
-                
-                char short_title[32]; 
-                int t_len = 0;
-                int current_str_px = 0;
-                
-                while(windows[w_id].title[t_len] != '\0' && t_len < 31) {
-                    unsigned char uc = (unsigned char)windows[w_id].title[t_len];
-                    int char_w = FONT_HAS(uc) ? (uc == ' ' ? 6 : font_prop[uc].width + 2) : 9;
-                    
-                    if (current_str_px + char_w > max_text_px) break;
-                    short_title[t_len] = windows[w_id].title[t_len];
-                    current_str_px += char_w;
-                    t_len++;
-                }
-                short_title[t_len] = '\0';
-                
-                int content_start_x = bx + (actual_btn_w - current_str_px) / 2;
-
-                // Puro testo su un ventaglio di luce. La sorgente sta sul bordo
-                // inferiore dello schermo, non del pulsante: e' quella corsa in
-                // piu' che permette ai raggi di aprirsi prima di arrivare al testo.
-                int gl_y = by - 4;
-                draw_rising_rays(bx, gl_y, actual_btn_w, fb_height - gl_y, RAYS_AUTO,
-                                 is_active_win ? 255 : 225,
-                                 is_active_win ? 0xFFFFC400 : 0xFFFFFFFF,
-                                 is_active_win ? 0xFFFFFFFF : 0);
-
-                // Mensola: sostegno, ripiano e fondo chiaro del testo
-                draw_text_shelf(bx, by, actual_btn_w);
-                
-                if (t_len > 0) {
-                    int tb_ty = by + 3;   // alzato: il testo poggia sul ripiano
-                    
-
-                    // Ombra nera appena accennata. Due passate a distanze
-                    // diverse allargano la sfumatura: una sola darebbe un
-                    // contorno netto invece di una diffusione morbida.
-                    draw_prop_string_bold_shadow(short_title, content_start_x, tb_ty, 4, 0xFF000000, 26);
-                    draw_prop_string_bold_shadow(short_title, content_start_x, tb_ty, 2, 0xFF000000, 34);
-                    draw_prop_string_bold(short_title, content_start_x, tb_ty, 0xFF000000);
-                }
-            }
-        }
-    }
-
-    // ========================================================================
-    // SEPARATORE MATEMATICO CON SIMBOLO DELL'INTEGRALE (Con Limite Anti-Collisione)
-    // ========================================================================
-    // 1. Calcoliamo l'ingombro teorico dei pulsanti delle app da sinistra.
-    int apps_occupied_end = tb_start_x + (valid_count * actual_btn_w_calc);
-    
-    // 2. Calcoliamo la posizione ideale del separatore (a destra delle app con respiro).
-    int sep_cx = apps_occupied_end + 24;
-    int sep_cy = tb_y + 13;
-
-    // 3. CAP DI SICUREZZA (Anti-Sovrapposizione):
-    // Il separatore non deve MAI invadere lo spazio vitale dell'icona Info.
-    // Fissiamo il limite massimo a 15 pixel a sinistra del tasto Info.
-    int max_sep_x = info_x - 15;
-    if (sep_cx > max_sep_x) {
-        sep_cx = max_sep_x;
-    }
-
-    // Il vassoio resta dove era; e' la mascotte a sollevarsi di due pixel,
-    // cosi' sembra posata invece che incollata.
-    home_tray_cx   = sep_cx;
-    home_tray_base = sep_cy - MASCOT_H / 2 + MASCOT_H + 1;
-    mascot_home_x  = sep_cx - MASCOT_W / 2;
-    mascot_home_y  = sep_cy - MASCOT_H / 2 - 2;
-
-        // Il vassoio e' statico: finisce in memoria insieme al resto
-    draw_tray(home_tray_cx, home_tray_base, 0xFFC8C8C8, 0xFF6E6E6E);
-
-    // La barra e' disegnata: la memorizziamo, prima di aggiungere cio' che e' vivo
-    if (tb_use_cache) {
-        for (int r = 0; r < trh; r++) {
-            uint32_t* src = &backbuffer[(try0 + r) * fb_width + trx0];
-            uint32_t* dst = &tb_cache[r * trw];
-            for (int c = 0; c < trw; c++) dst[c] = src[c];
-        }
-        tb_cache_sig = tsig;
-        tb_cx = trx0; tb_cy = try0; tb_cw = trw; tb_ch = trh;
-        tb_cache_ok = 1;
-    }
-
-    taskbar_live_layer();
-}
-
-// ----------------------------------------------------------------------------
-// MASCOTTE: una capsula metallica con gli occhi che si scambiano il colore a
-// ogni secondo. Prende la posizione dall'esterno perche' puo' vivere sulla
-// taskbar, sul vassoio di una finestra o appesa al cursore.
-// ----------------------------------------------------------------------------
-void draw_mascot(int bx2, int by2) {
-    const uint32_t bot_edge = 0xFF6E6E6E;
-    const uint32_t bot_core = 0xFFC8C8C8;
-
-    int bw2 = MASCOT_W, bh2 = MASCOT_H;
-    int sep_cx = bx2 + bw2 / 2;
-    int brad = bw2 / 2;                 // meta' larghezza: calotte semicircolari
-
-    
-    // Profilo speculare lungo la larghezza. La differenza fra metallo e plastica
-    // grigia sta tutta qui: la plastica schiarisce e scurisce una volta sola,
-    // il metallo ha una luce viva vicino alla sorgente, un cuore scuro e una
-    // SECONDA luce sul bordo opposto. Sono quei due picchi a farlo leggere come cromo.
-    static const short metal[13] = {
-        148, 196, 238, 255, 214, 158, 116,  96, 104, 132, 178, 222, 172
-    };
-
-    // Cosa riflette. Il centro della capsula prende cio' che le sta
-    // direttamente sotto; i fianchi prendono la meta' corrispondente della
-    // sua impronta allargata di un margine, cosi' la mascotte comincia a
-    // tingersi gia' mentre si avvicina a qualcosa, prima di sovrapporvisi.
-    // Il campionamento avviene PRIMA di disegnare corpo e alone, quindi legge
-    // la scena pulita e non se stessa.
-    const int REFL_M = 10;                       // margine di avvicinamento
-    int lr, lg, lb, rr, rg, rb, ur, ug, ub;
-    sample_ambient(bx2 - REFL_M,     by2 - REFL_M / 2,
-                   REFL_M + bw2 / 2, bh2 + REFL_M,          &lr, &lg, &lb);
-    sample_ambient(bx2 + bw2 / 2,    by2 - REFL_M / 2,
-                   bw2 / 2 + REFL_M + 1, bh2 + REFL_M,      &rr, &rg, &rb);
-    sample_ambient(bx2,              by2,
-                   bw2,              bh2,                   &ur, &ug, &ub);
-
-    // Bagliore dietro la mascotte. Sommando le coperture di capsule via via
-    // piu' grandi si ottiene un alone che segue la sagoma alla stessa distanza
-    // su ogni lato, invece di un cerchio che sui fianchi resterebbe largo e
-    // sulle calotte stretto.
-    // Va steso DOPO il campionamento dell'ambiente e PRIMA del corpo: altrimenti
-    // la mascotte rifletterebbe il proprio alone e si schiarirebbe da sola.
-    {
-        const int GSPREAD = 6;    // quanto si allarga
-        const int GMAX = 150;     // intensita' a ridosso del bordo
-
-        for (int py = by2 - GSPREAD; py < by2 + bh2 + GSPREAD; py++) {
-            for (int px = bx2 - GSPREAD; px < bx2 + bw2 + GSPREAD; px++) {
-                // Sotto la sagoma non serve: la coprira' il corpo
-                if (rrect_coverage(px, py, bx2, by2, bw2, bh2, brad) >= 250) continue;
-
-                int acc = 0;
-                for (int k = 1; k <= GSPREAD; k++)
-                    acc += rrect_coverage(px, py, bx2 - k, by2 - k,
-                                          bw2 + 2 * k, bh2 + 2 * k, brad + k);
-
-                int s = acc / GSPREAD;
-                if (s <= 0) continue;
-                s = s * s / 255;                  // caduta quadratica
-                int a = GMAX * s / 255;
-                if (a > 1) blend_pixel(px, py, 0xFFB98CF5, a);
-            }
-        }
-    }
-
-    for (int py = by2; py < by2 + bh2; py++) {
-        // Alle estremita' le calotte curvano via dalla sorgente e si spengono
-        int t = (py - by2) * 255 / (bh2 - 1);
-        int vshade = 255 - ((t < 40) ? (40 - t) * 2 : 0)
-                         - ((t > 200) ? (t - 200) * 2 : 0);
-        if (vshade < 150) vshade = 150;
-
-        for (int px = bx2; px < bx2 + bw2; px++) {
-            int cov = rrect_coverage(px, py, bx2, by2, bw2, bh2, brad);
-            if (cov <= 0) continue;
-
-            int inr = rrect_coverage(px, py, bx2 + 1, by2 + 1, bw2 - 2, bh2 - 2, brad - 1);
-
-            int col = px - bx2;
-            if (col < 0) col = 0;
-            if (col > 12) col = 12;
-
-            // Peso delle tre direzioni per questa colonna
-            int wl = 0, wr = 0;
-            if (col <= 3)      wl = (4 - col) * 64;
-            else if (col >= 9) wr = (col - 8) * 64;
-            int wu = 256 - wl - wr;
-
-            int ar = (lr * wl + rr * wr + ur * wu) / 256;
-            int ag = (lg * wl + rg * wr + ug * wu) / 256;
-            int ab = (lb * wl + rb * wr + ub * wu) / 256;
-
-            // Meta' riflesso, meta' grigio proprio: un metallo che riflettesse
-            // al cento per cento perderebbe la sua identita' e cambierebbe
-            // colore a ogni finestra che passa.
-            int base = (bot_core >> 16) & 0xFF;
-            ar = (ar + base) / 2;
-            ag = (ag + base) / 2;
-            ab = (ab + base) / 2;
-
-            int lum = metal[col] * vshade / 255;
-            int cr = ar * lum / 178;
-            int cg = ag * lum / 178;
-            int cb = ab * lum / 178;
-
-            if (cr < 16) cr = 16;
-            if (cr > 255) cr = 255;
-            if (cg < 16) cg = 16;
-            if (cg > 255) cg = 255;
-            if (cb < 16) cb = 16;
-            if (cb > 255) cb = 255;
-
-            uint32_t body = 0xFF000000 | (cr << 16) | (cg << 8) | cb;
-
-            blend_pixel(px, py, body, cov * inr / 255);
-            if (inr < 255) blend_pixel(px, py, bot_edge, cov * (255 - inr) / 255);
-        }
-    }
-
-    // Scintilla speculare: un solo pixel pieno sulla colonna piu' illuminata,
-    // in alto. E' minuscola ma e' cio' che dice all'occhio "questa superficie
-    // e' lucida", perche' solo una superficie levigata produce un punto netto.
-    blend_pixel(bx2 + 3, by2 + 3, 0xFFFFFFFF, 200);
-    blend_pixel(bx2 + 3, by2 + 4, 0xFFFFFFFF, 110);
-    blend_pixel(bx2 + 4, by2 + 3, 0xFFFFFFFF, 90);
-
-
-    // La maschera parte sopra la capsula e va larga quanto la sua parte
-    // interna: il ritaglio piu' sotto le da' da solo la curvatura della
-    // calotta, quindi copre tutto l'interno senza mai toccare il bordo.
-    // Solo l'arco inferiore resta una forma sua.
-    // Larghezza e mento identici a prima: ai fianchi ci pensa gia' il ritaglio
-    // dentro la capsula. Cambia solo il bordo alto, che ora parte sopra il
-    // corpo e prende da solo la curvatura della calotta.
-    int vis_x = sep_cx - 8,  vis_w = 17;
-    int vis_y = by2 - 2,     vis_h = 14;
-    int vis_split = by2 + 7;            // stessa quota di prima: mento invariato
-
-    for (int py = vis_y - 1; py < vis_y + vis_h + 1; py++) {
-        for (int px = vis_x - 1; px < vis_x + vis_w + 1; px++) {
-            // Ritagliata dentro la sagoma: sul bordo della capsula si ferma
-            int in = rrect_coverage(px, py, bx2 + 1, by2 + 1, bw2 - 2, bh2 - 2, brad - 1);
-            if (in <= 0) continue;
-
-            int cv = visor_cov(px, py, vis_x, vis_y, vis_w, vis_h, vis_split);
-
-            // Filo nero: e' la sagoma allargata di un pixel MENO la sagoma
-            // vera. Piu' sottile di cosi' non si puo' fare, e resta morbido
-            // perche' nasce dalla differenza di due coperture antialiasate.
-            int out = visor_cov(px, py, vis_x - 1, vis_y - 1, vis_w + 2, vis_h + 2, vis_split + 1);
-            if (out > cv) blend_pixel(px, py, 0xFF000000, (out - cv) * in / 255);
-
-            //if (cv > 0) blend_pixel(px, py, 0xFFFFFFFF, cv * in / 255);
-            if (cv > 0) {
-                // Stesso profilo speculare del corpo, ma appena accennato:
-                // e' la curva della riflessione a dire di che materiale e'
-                // fatta una superficie, non il suo colore. Applicandola anche
-                // qui, bianco e grigio diventano lo stesso metallo in due
-                // finiture invece di due materiali diversi.
-                int mc = px - bx2;
-                if (mc < 0) mc = 0;
-                if (mc > 12) mc = 12;
-
-                // L'escursione va aperta sul serio: su un fondo quasi bianco
-                // l'occhio distingue le differenze molto peggio che sui toni
-                // medi, e trenta livelli spalmati su undici colonne finiscono
-                // sotto la soglia di percezione.
-                const int MASK_LO = 190;
-                int sh = MASK_LO + (metal[mc] - 96) * (255 - MASK_LO) / 159;
-                if (sh < 0) sh = 0;
-                if (sh > 255) sh = 255;
-
-                // La maschera raccoglie anche l'ambiente, come il corpo. Senza
-                // questo, quando la mascotte riflette il colore di una finestra
-                // il grigio cambia tinta e il bianco no: e i due tornano a
-                // sembrare materiali diversi proprio quando si nota di piu'.
-                int mr = (sh * 4 + ur) / 5;
-                int mg = (sh * 4 + ug) / 5;
-                int mb = (sh * 4 + ub) / 5;
-                if (mr > 255) mr = 255;
-                if (mg > 255) mg = 255;
-                if (mb > 255) mb = 255;
-
-                uint32_t mask = 0xFF000000 | (mr << 16) | (mg << 8) | mb;
-                blend_pixel(px, py, mask, cv * in / 255);
-            }
-        }
-    }
-    // Occhi: due cerchi pieni nella calotta superiore, senza pupille.
-    // Si scambiano rosso e verde a ogni secondo.
-    uint32_t eye_l = (rtc_second & 1) ? 0xFFF52A1C : 0xFF1C74F5;
-    uint32_t eye_r = (rtc_second & 1) ? 0xFF1C74F5 : 0xFFF52A1C;
-    int eye_y = by2 + 6;
-
-    fill_circle_aa(sep_cx - 3, eye_y, 2, eye_l);
-    fill_circle_aa(sep_cx + 3, eye_y, 2, eye_r);
-    
-}
-
-
-// ----------------------------------------------------------------------------
-// Animazione di minimizzazione (effetto lampada magica): sagoma a imbuto che
-// si stringe verso il bottone della taskbar. Legge solo variabili globali.
-// ----------------------------------------------------------------------------
-static void render_genie_animation(void) {
-    if (!anim_active || anim_h <= 0) return;
-
-    uint32_t bg_color        = 0xFFFFFFFF; // Bianco puro di fondo
-    uint32_t pinstripe_color = 0xFFE8E8E8; // Grigio Pinstripe
-    uint32_t border_color    = 0xFF808080; // Bordo di definizione
-
-    // 1. Calcolo del progresso temporale dell'animazione (da 0 a 100)
-    int prog = 0;
-    if (anim_frames_total > 0) {
-        prog = ((anim_frames_total - anim_frames_left) * 100) / anim_frames_total;
-    }
-    if (prog > 100) prog = 100;
-
-    // 2. Centri di gravità e larghezze globali
-    int c_start   = anim_start_x + (anim_start_w / 2);
-    int c_target  = anim_target_x + (anim_target_w / 2);
-    int c_current = anim_x + (anim_w / 2);
-
-    // 3. Progresso orizzontale accelerato per la base (si allinea nel primo 50% del tempo)
-    int align_linear = prog * 2;
-    if (align_linear > 100) align_linear = 100;
-
-    // Applico una curva Ease-Out quadratica all'allineamento per una frenata morbida sul bottone
-    int align_p = (align_linear * (200 - align_linear)) / 100;
-
-    // Target dinamici ed esclusivi per la base della finestra:
-    // A inizio animazione (align_p=0) la base è dritta e larga quanto l'app originale.
-    // Scorrendo verso align_p=100, si sposta e si stringe per incastrarsi sul bottone.
-    int c_bottom_target = c_start + ((c_target - c_start) * align_p) / 100;
-    int w_bottom_target = anim_start_w + ((anim_target_w - anim_start_w) * align_p) / 100;
-
-    // Disegniamo la sagoma a imbuto riga per riga
-    for (int ly = anim_y; ly < anim_y + anim_h; ly++) {
-        int dy = ly - anim_y; // Distanza dalla cima
-
-        // A. MATEMATICA DELL'IMBUTO (Svasatura a Tromba)
-        int t = (dy * 100) / anim_h;
-        int inv_t = 100 - t;
-        int pull = 100 - ((inv_t * inv_t * inv_t) / 10000);
-
-        // B. Interpolazione geometrica della riga mirata ai target dinamici della base
-        int cx = c_current + ((c_bottom_target - c_current) * pull) / 100;
-        int lw = anim_w + ((w_bottom_target - anim_w) * pull) / 100;
-
-        if (lw < 4) lw = 4; // Sicurezza di rendering
-        int rx = cx - (lw / 2);
-
-        // C. COLORAZIONE RIGA CON PINSTRIPE
-        if (dy <= 1 || dy >= anim_h - 2) {
-            draw_rect(rx, ly, lw, 1, border_color);
-        } else {
-            draw_rect(rx, ly, 2, 1, border_color);
-            draw_rect(rx + lw - 2, ly, 2, 1, border_color);
-
-            uint32_t row_color = (dy % 4 >= 2) ? pinstripe_color : bg_color;
-            draw_rect(rx + 2, ly, lw - 4, 1, row_color);
-        }
-    }
-}
-// ----------------------------------------------------------------------------
-// Nuvoletta sopra il vassoio di casa vuoto: dice quale applicazione sta usando
-// la mascotte. Stesso stile di quella del percorso sulle finestre, ma rivolta
-// verso il basso, perche' la taskbar e' in fondo allo schermo.
-// ----------------------------------------------------------------------------
-static void draw_mascot_tip(void) {
-    if (!mascot_tip) return;
-    if (mascot_host < 0 || mascot_host >= MAX_WINDOWS || !windows[mascot_host].active) {
-        mascot_tip = 0;
-        return;
-    }
-
-    // "Robot position: " seguito dal nome dell'applicazione. Composto a mano
-    // perche' nel kernel non c'e' una strcat, e con un tetto alla lunghezza:
-    // un titolo lunghissimo non deve sforare il buffer.
-    char msg[96];
-    const char* pre  = "Robot position: ";
-    const char* name = windows[mascot_host].title;
-    int k = 0;
-    for (int i = 0; pre[i]  && k < 95; i++) msg[k++] = pre[i];
-    for (int i = 0; name[i] && k < 95; i++) msg[k++] = name[i];
-    msg[k] = '\0';
-
-    int bw = get_prop_string_width(msg) + 20;
-    int bh = 24;
-
-    int tip_x = home_tray_cx;
-    // La coda si posa sul bordo superiore del vetro della taskbar: la punta
-    // cade sulla riga appena sopra, cosi' tocca il filo nero senza coprirlo.
-    int point = taskbar_panel_top() - 1;
-    int bx = tip_x - bw / 2;
-    int by = point - bh - 4;
-    if (bx < 2) bx = 2;
-    if (bx + bw > fb_width - 2) bx = fb_width - 2 - bw;
-
-    uint32_t bg = active_theme.tooltip_bg, ink = 0xFF000000;
-
-    draw_rect(bx + 1, by, bw - 2, bh, bg);
-    draw_rect(bx, by + 1, bw, bh - 2, bg);
-    draw_rect(bx + 1, by, bw - 2, 1, ink);
-    draw_rect(bx + 1, by + bh - 1, bw - 2, 1, ink);
-    draw_rect(bx, by + 1, 1, bh - 2, ink);
-    draw_rect(bx + bw - 1, by + 1, 1, bh - 2, ink);
-
-    // Triangolo verso il basso: la prima riga riapre il bordo della nuvola
-    for (int ty = 0; ty < 6; ty++) {
-        int tw = 11 - ty * 2;
-        int tx = tip_x - 5 + ty;
-        int cy = by + bh - 1 + ty;
-        draw_rect(tx, cy, tw, 1, bg);
-        draw_pixel(tx - 1, cy, ink);
-        draw_pixel(tx + tw, cy, ink);
-    }
-
-    draw_prop_string(msg, bx + 10, by + 4, ink);
-}
-// ----------------------------------------------------------------------------
-// Nuvoletta informativa (tooltip stile XP) sopra l'icona della finestra attiva.
-// Legge solo variabili globali.
-// ----------------------------------------------------------------------------
-static void render_tooltip(void) {
-    if (active_tooltip_window == -1 || !windows[active_tooltip_window].active) return;
-
-    window_t* twin = &windows[active_tooltip_window];
-
-    int text_w = get_prop_string_width(twin->full_path);
-    int bub_w = text_w + 20; // 10px di padding interno
-    int bub_h = 24;
-
-    int ix = twin->x + 6;
-    int iy = twin->y + 8;
-
-    // Punta del triangolo (Centro-basso dell'icona)
-    int tip_x = ix + 8;
-    int tip_y = iy - 2;
-
-    int bx = tip_x - 12;
-
-    // ABBASSATA DI 2 PIXEL: Ora il bordo inferiore combacia perfettamente col triangolo!
-    int by = tip_y - 4 - bub_h;
-
-    // TEMATIZZATO: Colore di sfondo della nuvoletta
-    uint32_t bub_color = active_theme.tooltip_bg;
-    uint32_t border_color = 0xFF000000; // Nero fine
-
-    // Sistema Anti-Uscita dallo schermo
-    int draw_triangle = 1;
-    if (by < 0) {
-        by = iy + 22; // Nuvola SOTTO l'icona
-        tip_y = by - 5;
-        draw_triangle = 2; // Triangolo rovesciato
-    }
-    if (bx < 0) bx = 0;
-    if (bx + bub_w > fb_width) bx = fb_width - bub_w;
-
-    // 1. Corpo principale (Arrotondato 1px)
-    draw_rect(bx + 1, by, bub_w - 2, bub_h, bub_color);
-    draw_rect(bx, by + 1, bub_w, bub_h - 2, bub_color);
-
-    // 2. Bordi del corpo
-    draw_rect(bx + 1, by, bub_w - 2, 1, border_color);
-    draw_rect(bx + 1, by + bub_h - 1, bub_w - 2, 1, border_color);
-    draw_rect(bx, by + 1, 1, bub_h - 2, border_color);
-    draw_rect(bx + bub_w - 1, by + 1, 1, bub_h - 2, border_color);
-
-    // 3. Triangolo di connessione
-    if (draw_triangle == 1) { // Punta in basso
-        for(int ty = 0; ty < 6; ty++) {
-            int tw = 1 + (ty * 2);
-            int tx = tip_x - ty;
-            int current_y = tip_y - ty;
-            draw_rect(tx, current_y, tw, 1, bub_color);
-            draw_pixel(tx - 1, current_y, border_color);
-            draw_pixel(tx + tw, current_y, border_color);
-        }
-        // Cancelliamo esattamente gli 11 pixel di bordo nero sopra al triangolo
-        draw_rect(tip_x - 5, by + bub_h - 1, 11, 1, bub_color);
-    } else if (draw_triangle == 2) { // Punta in alto
-        for(int ty = 0; ty < 6; ty++) {
-            int tw = 1 + (ty * 2);
-            int tx = tip_x - ty;
-            int current_y = tip_y + ty;
-            draw_rect(tx, current_y, tw, 1, bub_color);
-            draw_pixel(tx - 1, current_y, border_color);
-            draw_pixel(tx + tw, current_y, border_color);
-        }
-        draw_rect(tip_x - 4, by, 9, 1, bub_color);
-    }
-
-    // 4. Testo del percorso
-    draw_prop_string(twin->full_path, bx + 10, by + 4, border_color);
-}
-
-
-// ----------------------------------------------------------------------------
-// Overlay della barra di progresso (copia file). Legge solo variabili globali.
-// ----------------------------------------------------------------------------
-static void render_progress_overlay(void) {
-    if (!show_progress_bar || progress_total <= 0) return;
-
-    int pb_w = 300; int pb_h = 70;
-    int pb_x = (fb_width - pb_w) / 2; int pb_y = (fb_height - pb_h) / 2;
-
-    draw_window(pb_x, pb_y, pb_w, pb_h, 1);
-    draw_prop_string_bold("Copia file in corso...", pb_x + 10, pb_y + 8, 0xFFFFFFFF);
-
-    int fill_w = (progress_current * (pb_w - 20)) / progress_total;
-    if (fill_w > pb_w - 20) fill_w = pb_w - 20; // Cap grafico
-
-    draw_textfield(pb_x + 10, pb_y + 35, pb_w - 20, 14, 0xFFE1E1E1);
-    if (fill_w > 0) draw_rect(pb_x + 12, pb_y + 37, fill_w - 4, 10, 0xFF05339b);
-
-    // Calcolo sicuro percentuale (anti-overflow 32bit)
-    int pct = 0;
-    if (progress_total > 100) pct = progress_current / (progress_total / 100);
-    else pct = (progress_current * 100) / progress_total;
-    if (pct > 100) pct = 100;
-
-    char pct_str[32]; itoa(pct, pct_str);
-    int p_idx = 0; while(pct_str[p_idx]) p_idx++;
-    pct_str[p_idx++] = '%'; pct_str[p_idx] = '\0';
-    draw_prop_string_bold(pct_str, pb_x + (pb_w/2) - 10, pb_y + 34, 0xFFFFFFFF);
-}
-
-
-// ----------------------------------------------------------------------------
-// I tre comandi della finestra. Estratti in funzione perche' a finestra normale
-// si disegnano insieme alla barra del titolo, mentre da massimizzata vanno
-// tracciati DOPO il pannello dei menu, che altrimenti li coprirebbe.
-// ----------------------------------------------------------------------------
-static void draw_window_controls(window_t* win, int w_idx, int is_top,
-                                 int mouse_x, int mouse_y, int is_clicking) {
-    int btn_x, max_x, min_x, btn_y;
-    window_btns(win, &btn_x, &max_x, &min_x, &btn_y);
-
-    uint32_t symbol_color = 0xFF000000;
-    if (is_top && mouse_x >= min_x && mouse_x <= btn_x + 23 &&
-        mouse_y >= btn_y && mouse_y <= btn_y + 19) {
-        symbol_color = 0xFFFFFFFF;
-    }
-
-    uint32_t glass_light = 0xFFFFFFFF;
-    uint32_t glass_shadow = 0xFF575757;
-
-    // --- CHIUDI ---
-    uint32_t close_bg = is_top ? active_theme.window_close_btn : active_theme.window_bg;
-    uint32_t cur_close_light = glass_light;
-    if (is_clicking && pressed_window_id == w_idx && pressed_window_btn == 1) {
-        close_bg = 0xFF000000
-            | ((((close_bg >> 16) & 0xFF) * 75 / 100) << 16)
-            | ((((close_bg >> 8) & 0xFF) * 75 / 100) << 8)
-            |   ((close_bg & 0xFF) * 75 / 100);
-        cur_close_light = 0xFFC0C0C0;
-    }
-    draw_button(btn_x, btn_y, 24, 20, close_bg, cur_close_light, glass_shadow);
-    draw_ui_glyph_16(ui_glyph_close, btn_x + 4, btn_y + 2, symbol_color);
-
-    // --- MASSIMIZZA ---
-    uint32_t max_bg = active_theme.window_ctrl_btn;
-    uint32_t cur_max_light = glass_light;
-    if (is_clicking && pressed_window_id == w_idx && pressed_window_btn == 2) {
-        max_bg = 0xFF000000
-            | ((((max_bg >> 16) & 0xFF) * 75 / 100) << 16)
-            | ((((max_bg >> 8) & 0xFF) * 75 / 100) << 8)
-            |   ((max_bg & 0xFF) * 75 / 100);
-        cur_max_light = 0xFFC0C0C0;
-    }
-    draw_button(max_x, btn_y, 24, 20, max_bg, cur_max_light, glass_shadow);
-    if (win->is_maximized) draw_ui_glyph_16(ui_glyph_restore, max_x + 4, btn_y + 2, symbol_color);
-    else                   draw_ui_glyph_16(ui_glyph_maximize, max_x + 4, btn_y + 2, symbol_color);
-
-    // --- MINIMIZZA ---
-    uint32_t min_bg = active_theme.window_ctrl_btn;
-    uint32_t cur_min_light = glass_light;
-    if (is_clicking && pressed_window_id == w_idx && pressed_window_btn == 3) {
-        min_bg = 0xFF000000
-            | ((((min_bg >> 16) & 0xFF) * 75 / 100) << 16)
-            | ((((min_bg >> 8) & 0xFF) * 75 / 100) << 8)
-            |   ((min_bg & 0xFF) * 75 / 100);
-        cur_min_light = 0xFFC0C0C0;
-    }
-    draw_button(min_x, btn_y, 24, 20, min_bg, cur_min_light, glass_shadow);
-    draw_ui_glyph_16(ui_glyph_minimize, min_x + 4, btn_y + 2, symbol_color);
-}
-
-// I tre comandi (chiudi, massimizza, minimizza) disegnati "dal vivo" sopra la
-// finestra, a ogni fotogramma, invece di stare nella sua memoria. Cambiano
-// aspetto al passaggio del mouse e alla pressione: tenendoli fuori, quei
-// cambiamenti costano il disegno di tre pulsantini, non dell'intera finestra.
-// La finestra massimizzata e il menu principale non hanno comandi qui: la
-// prima li ha nel pannello, disegnati a parte.
-static void draw_live_controls(window_t* win, int w, int is_top,
-                               int mouse_x, int mouse_y, int is_clicking) {
-    if (win->type == WIN_TYPE_START_MENU || win->is_maximized) return;
-    draw_window_controls(win, w, is_top, mouse_x, mouse_y, is_clicking);
-}
-
-// ----------------------------------------------------------------------------
-// MENU DELLA BARRA SUPERIORE
-// Il pannello appartiene alla finestra che ha il fuoco: se quella espone dei
-// menu li mostra, altrimenti resta al desktop e porta il nome del sistema.
-// Geometria in un posto solo: disegno e click devono concordare al pixel.
-// ----------------------------------------------------------------------------
-#define MENU_PAD   10          // respiro ai lati di ogni titolo
-#define MENU_ITEM_H 20         // altezza di una voce a tendina
-
-static int menu_title_box(window_t* win, int idx, int* out_w) {
-    int x = 8;
-    for (int i = 0; i < idx; i++)
-        x += get_prop_string_width_bold(win->menu_titles[i]) + MENU_PAD * 2;
-    if (out_w) *out_w = get_prop_string_width_bold(win->menu_titles[idx]) + MENU_PAD * 2;
-    return x;
-}
-
-static int menu_drop_w(window_t* win, int idx) {
-    int w = 60;
-    for (int i = 0; i < win->menu_item_count[idx]; i++) {
-        int tw = get_prop_string_width_bold(win->menu_items[idx][i]) + 28;
-        if (tw > w) w = tw;
-    }
-    return w;
-}
-
-// Indice della finestra che possiede la barra, oppure -1 (barra del desktop).
-static int panel_owner(void) {
-    int f = global_active_win;
-    if (f >= 0 && f < MAX_WINDOWS && windows[f].active && !windows[f].is_minimized) return f;
-    return -1;
-}
-
-static void draw_panel_menus(int mouse_x, int mouse_y) {
-    int f = panel_owner();
-
-    // Nessuna finestra selezionata: la barra e' del sistema
-    if (f < 0 || windows[f].menu_count <= 0) {
-        draw_prop_string_bold_shadow("III-Millennium OS", 12, 4, 2, 0xFF000000, 34);
-        draw_prop_string_bold("III-Millennium OS", 12, 4, 0xFF000000);
-        return;
-    }
-
-    window_t* win = &windows[f];
-    for (int i = 0; i < win->menu_count; i++) {
-        int bw, bx = menu_title_box(win, i, &bw);
-        int open = (open_menu_win == f && open_menu_idx == i);
-        int hot  = (mouse_x >= bx && mouse_x < bx + bw && mouse_y < PANEL_BAR_H);
-
-        if (open || hot) {
-            uint32_t hl = open ? 0xFF1E5FA8 : 0xFFFFFFFF;
-            int a = open ? 255 : 90;
-            for (int py = 1; py < PANEL_BAR_H - 1; py++)
-                for (int px = bx; px < bx + bw; px++)
-                    blend_pixel(px, py, hl, a);
-        }
-
-        uint32_t tc = open ? 0xFFFFFFFF : 0xFF000000;
-        if (!open) draw_prop_string_bold_shadow(win->menu_titles[i], bx + MENU_PAD, 4, 2, 0xFF000000, 30);
-        draw_prop_string_bold(win->menu_titles[i], bx + MENU_PAD, 4, tc);
-    }
-}
-
-// La tendina esce dal pannello e copre le finestre: va disegnata per ultima.
-static void draw_panel_dropdown(int mouse_x, int mouse_y) {
-    if (open_menu_win < 0 || open_menu_idx < 0) return;
-    int f = open_menu_win;
-    if (f >= MAX_WINDOWS || !windows[f].active) { open_menu_win = -1; return; }
-
-    window_t* win = &windows[f];
-    if (open_menu_idx >= win->menu_count) { open_menu_idx = -1; return; }
-
-    int n = win->menu_item_count[open_menu_idx];
-    if (n <= 0) return;
-
-    int dx = menu_title_box(win, open_menu_idx, 0);
-    int dy = PANEL_BAR_H;
-    int dw = menu_drop_w(win, open_menu_idx);
-    int dh = n * MENU_ITEM_H + 6;
-
-    draw_window_shadow(dx, dy, dw, dh);
-    draw_rect(dx, dy, dw, dh, 0xFFF2F2F2);
-    draw_rect(dx, dy, dw, 1, 0xFF000000);
-    draw_rect(dx, dy + dh - 1, dw, 1, 0xFF000000);
-    draw_rect(dx, dy, 1, dh, 0xFF000000);
-    draw_rect(dx + dw - 1, dy, 1, dh, 0xFF000000);
-
-    for (int i = 0; i < n; i++) {
-        int iy = dy + 3 + i * MENU_ITEM_H;
-        int hot = (mouse_x > dx && mouse_x < dx + dw - 1 &&
-                   mouse_y >= iy && mouse_y < iy + MENU_ITEM_H);
-        // Stesso azzurro chiaro del corpo dei bottoni, cosi' l'evidenziazione
-        // parla la stessa lingua del resto dell'interfaccia.
-        if (hot) draw_rect(dx + 1, iy, dw - 2, MENU_ITEM_H, active_theme.button_body);
-        draw_prop_string_bold(win->menu_items[open_menu_idx][i], dx + 14, iy + 2, 0xFF000000);
-    }
-}
-// Copertura antialiasata di un'ellisse. Serve una funzione dedicata perche'
-// con due cerchi la mezzaluna viene per forza profonda: sono gli assi
-// indipendenti a permettere una conca bassa e larga.
-static int ellipse_cov(int px, int py, int cx, int cy, int rx, int ry) {
-    if (rx < 1 || ry < 1) return 0;
-    int rr = rx * ry * 8;
-    int hits = 0;
-    for (int sy = 0; sy < 4; sy++) {
-        int fy = (py * 8 + sy * 2 + 1) - (cy * 8 + 4);
-        for (int sx = 0; sx < 4; sx++) {
-            int fx = (px * 8 + sx * 2 + 1) - (cx * 8 + 4);
-            long a = (long)fx * ry, b = (long)fy * rx;
-            if (a * a + b * b <= (long)rr * rr) hits++;
-        }
-    }
-    return hits * 255 / 16;
-}
-// ----------------------------------------------------------------------------
-// Vassoio a conca. Un'ellissi larga e bassa a cui se ne sottrae una seconda
-// spostata in alto: ne esce una scodella con i bordi appena rialzati.
-// La finitura e' la stessa della mascotte e della mensola: luce a sinistra,
-// cuore scuro, seconda luce sul bordo destro. Sono i due picchi separati a
-// farla leggere come metallo invece che come plastica grigia.
-// 'base' e' la riga piu' bassa del vassoio.
-// ----------------------------------------------------------------------------
-static void draw_tray(int cx, int base, uint32_t fill, uint32_t rim) {
-    (void)fill;
-    const int RX = 8, RY = 4, IRX = 7, IRY = 3, DY = 1;
-    int cy = base - RY;
-
-    static const short tray_metal[17] = {
-        150, 198, 236, 255, 242, 208, 168, 134, 112,
-        118, 138, 170, 206, 238, 250, 216, 176
-    };
-
-    for (int py = cy - RY - 1; py <= cy + RY + 1; py++) {
-        for (int px = cx - RX - 1; px <= cx + RX + 1; px++) {
-            int o = ellipse_cov(px, py, cx, cy, RX, RY);
-            if (o <= 0) continue;
-            int i = ellipse_cov(px, py, cx, cy - DY, IRX, IRY);
-            int cov = o - i;
-            if (cov <= 0) continue;
-
-            // Sagoma rientrata di un pixel su entrambi i bordi: e' lo spessore
-            // del filo scuro, lo stesso di mensola e mascotte.
-            int o2 = ellipse_cov(px, py, cx, cy, RX - 1, RY - 1);
-            int i2 = ellipse_cov(px, py, cx, cy - DY, IRX + 1, IRY + 1);
-            int inr = o2 - i2;
-            if (inr < 0) inr = 0;
-
-            int col = px - (cx - RX);
-            if (col < 0) col = 0;
-            if (col > 16) col = 16;
-
-            int v = tray_metal[col];
-            uint32_t body = 0xFF000000 | (v << 16) | (v << 8) | v;
-
-            blend_pixel(px, py, body, cov * inr / 255);
-            if (inr < 255) blend_pixel(px, py, rim, cov * (255 - inr) / 255);
-        }
-    }
-}
-
-// Hash deterministico. Le traiettorie devono dipendere solo dal tempo e
-// dall'indice: se fossero casuali a ogni fotogramma le particelle
-// sfarfallerebbero invece di salire.
-static unsigned tray_hash(int a) {
-    unsigned h = (unsigned)a * 2654435761u;
-    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
-    return h;
-}
-
-// ----------------------------------------------------------------------------
-// Particelle che salgono dalla conca del vassoio. Ognuna ha il proprio
-// sfasamento, cosi' il flusso e' continuo invece che a ondate, e una deriva
-// laterale che cresce con la quota, come una scintilla che si allarga salendo.
-// ----------------------------------------------------------------------------
-static void draw_tray_particles(int cx, int base, int seed) {
-    const int N    = 8;
-    const int LIFE = 130;                 // tick di un ciclo completo
-    const int RISE = 20;                  // quanto salgono, in pixel
-    // La barra del titolo e' chiara (luminanza 204): un alone chiaro non ha
-    // margine per schiarire e sparisce. Qui l'alone e' viola PROFONDO, che
-    // contro la sabbia stacca di oltre cento punti, e il nucleo resta chiaro.
-    // Cosi' la particella si legge come una gemma accesa invece che come un
-    // velo. E' la stessa famiglia di viola della mascotte, solo piu' saturo.
-    const uint32_t VIOLA  = 0xFF7C3AED;   // alone profondo
-    const uint32_t NUCLEO = 0xFFF3E8FF;   // cuore quasi bianco
-
-    for (int i = 0; i < N; i++) {
-        unsigned h = tray_hash(seed * 977 + i * 131);
-
-        int t = (system_ticks + (int)(h % LIFE) + i * LIFE / N) % LIFE;
-        int p = t * 255 / LIFE;           // avanzamento del ciclo, 0..255
-
-        int y = base - 4 - p * RISE / 255;
-        int x = cx + (((int)((h >> 8) & 7)) - 3) * p / 255;
-
-        // Nasce in fretta, si spegne lentamente
-        int a = (p < 60) ? (p * 255 / 60) : (255 - (p - 60) * 255 / 195);
-        if (a <= 0) continue;
-        a = a * (205 + (int)((h >> 16) & 50)) / 255;   // ogni scintilla ha la sua luce
-
-        // Disco di circa cinque pixel: il colore passa dal nucleo chiaro al
-        // viola della mascotte allontanandosi dal centro, e l'intensita' cala
-        // con il quadrato della distanza. E' quel doppio gradiente, di tinta
-        // e di luce insieme, a far sembrare la particella accesa invece che
-        // semplicemente colorata.
-        int nr = (NUCLEO >> 16) & 0xFF, ng = (NUCLEO >> 8) & 0xFF, nb = NUCLEO & 0xFF;
-        int vr = (VIOLA  >> 16) & 0xFF, vg = (VIOLA  >> 8) & 0xFF, vb = VIOLA  & 0xFF;
-
-        for (int oy = -3; oy <= 3; oy++) {
-            for (int ox = -3; ox <= 3; ox++) {
-                int d2 = ox * ox + oy * oy;
-                if (d2 > 9) continue;
-
-                int t = d2 * 255 / 9;              // 0 al centro, 255 al bordo
-                int cr = nr + (vr - nr) * t / 255;
-                int cg = ng + (vg - ng) * t / 255;
-                int cb = nb + (vb - nb) * t / 255;
-
-                int wgt = 255 - t;
-                wgt = wgt * wgt / 255;             // caduta morbida
-
-                blend_pixel(x + ox, y + oy,
-                            0xFF000000 | (cr << 16) | (cg << 8) | cb,
-                            a * wgt / 255);
-            }
-        }
-    }
-}
-
-// ============================================================================
-// CONTATORE DEI MILLISECONDI PER FOTOGRAMMA
-// Il timer di sistema batte ogni 10 ms: per un fotogramma e' troppo grossolano.
-// Si usa il contatore di cicli della CPU (rdtsc), tarato di continuo contro il
-// timer: ogni secondo si misura quanti cicli sono trascorsi e se ne ricava
-// quanti ne vale un millisecondo. Cosi' la misura resta valida anche se la
-// frequenza della CPU (o dell'emulatore) cambia.
-// ============================================================================
-static inline uint64_t rdtsc64(void) {
-    uint32_t lo, hi;
-    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
-}
-
-static uint64_t perf_tsc_ref = 0;
-static uint32_t perf_tick_ref = 0;
-static uint32_t perf_cyc_per_ms = 0;   // 0 = taratura non ancora pronta
-static uint32_t perf_frame_x10 = 0;    // durata media del fotogramma, in decimi di ms
-
-static void perf_calibrate(void) {
-    uint64_t now = rdtsc64();
-    uint32_t t = system_ticks;
-    if (perf_tsc_ref == 0) { perf_tsc_ref = now; perf_tick_ref = t; return; }
-    uint32_t dt = t - perf_tick_ref;
-    if (dt >= 100) {                               // un secondo di campione
-        perf_cyc_per_ms = (uint32_t)((now - perf_tsc_ref) / (uint64_t)(dt * 10));
-        perf_tsc_ref = now;
-        perf_tick_ref = t;
-    }
-}
-
-static void perf_record(uint64_t t0, uint64_t t1) {
-    if (!perf_cyc_per_ms) return;
-    uint32_t cur = (uint32_t)((t1 - t0) * 10 / perf_cyc_per_ms);
-    // Media mobile: il valore istantaneo cambierebbe a ogni fotogramma e non
-    // si riuscirebbe a leggerlo
-    perf_frame_x10 = (perf_frame_x10 * 7 + cur) / 8;
-}
-
-// Scomposizione del fotogramma in fasi. Ogni perf_mark chiude una fase e le
-// attribuisce il tempo trascorso dal segno precedente.
-#define PERF_N 6
-static const char* perf_label[PERF_N] = {
-    "sfondo", "finestre", "barra", "taskbar", "extra", "swap"
-};
-static uint32_t perf_part_x10[PERF_N];
-static uint64_t perf_mark_t;
-
-static void perf_mark(int part) {
-    uint64_t now = rdtsc64();
-    if (perf_cyc_per_ms) {
-        uint32_t cur = (uint32_t)((now - perf_mark_t) * 10 / perf_cyc_per_ms);
-        perf_part_x10[part] = (perf_part_x10[part] * 7 + cur) / 8;
-    }
-    perf_mark_t = now;
-}
-
-// Scrive "12.3" in coda alla stringa, restituisce la nuova lunghezza
-static int perf_put_x10(char* s, int k, uint32_t v) {
-    uint32_t ip = v / 10;
-    char d[12];
-    int n = 0;
-    do { d[n++] = (char)('0' + ip % 10); ip /= 10; } while (ip && n < 10);
-    while (n) s[k++] = d[--n];
-    s[k++] = '.';
-    s[k++] = (char)('0' + v % 10);
-    return k;
-}
-
-// Conservata per le prossime misure: unused evita l'avviso finche' resta spenta
-static void __attribute__((unused)) draw_perf_counter(void) {
-    char s[24];
-    int k = 0;
-
-    if (!perf_cyc_per_ms) {
-        const char* w = "-- ms";
-        while (w[k]) { s[k] = w[k]; k++; }
-    } else {
-        k = perf_put_x10(s, k, perf_frame_x10);
-        s[k++] = ' '; s[k++] = 'm'; s[k++] = 's';
-    }
-    s[k] = '\0';
-
-    // Totale allineato a destra, prima dei 120 pixel riservati a vassoio e
-    // comandi della finestra massimizzata: non li copre mai.
-    int tx = fb_width - 120 - get_prop_string_width(s);
-    draw_prop_string(s, tx, 4, 0xFF404040);
-
-    if (!perf_cyc_per_ms) return;
-
-    // Scomposizione, in grigio piu' chiaro, subito a sinistra del totale
-    char b[160];
-    int j = 0;
-    for (int i = 0; i < PERF_N; i++) {
-        const char* l = perf_label[i];
-        while (*l && j < 140) b[j++] = *l++;
-        b[j++] = ' ';
-        j = perf_put_x10(b, j, perf_part_x10[i]);
-        if (i < PERF_N - 1) { b[j++] = ' '; b[j++] = ' '; }
-    }
-    b[j] = '\0';
-    draw_prop_string(b, tx - 20 - get_prop_string_width(b), 4, 0xFF707070);
-}
-
-// ============================================================================
-// MEMORIA DELLE FINESTRE
-// Ogni finestra memorizza i propri pixel e li riusa finche' la sua "firma"
-// non cambia. La firma e' un hash di tutto cio' che ne determina l'aspetto:
-// se un fattore mancasse, la finestra resterebbe congelata su un'immagine
-// vecchia, quindi qui dentro va messo TUTTO cio' che il suo disegno legge.
-// Restano vivi a ogni fotogramma solo ombra, particelle e mascotte: la prima
-// dipende da cio' che c'e' sotto, le altre due sono animate.
-// ============================================================================
-static uint32_t sig_u32(uint32_t h, uint32_t v) {
-    h ^= v;
-    h *= 16777619u;
-    return h;
-}
-
-static uint32_t sig_bytes(uint32_t h, const void* p, int n) {
-    const uint8_t* b = (const uint8_t*)p;
-    for (int i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; }
-    return h;
-}
-
-// Si puo' memorizzare? Solo finestre interamente a schermo e a dimensione
-// normale, di un tipo stabile. Esclusi i menu, che reagiscono a ogni
-// movimento, e le app con immagini: i loro pixel stanno nella memoria
-// dell'app e possono cambiare senza che la firma se ne accorga.
-static int window_cacheable(window_t* win) {
-    // Anche la finestra massimizzata si memorizza: i suoi tre comandi, che
-    // migrano nel pannello, si disegnano a parte dopo il pannello stesso.
-    if (win->type != WIN_TYPE_TERMINAL && win->type != WIN_TYPE_APP_GUI) return 0;
-    // Anche una finestra che sporge dal bordo si puo' memorizzare: basta che
-    // possa stare tutta nello schermo, per poterla disegnare nella posizione di
-    // studio quando il suo contenuto cambia (vedi studio_save).
-    if (win->w > fb_width || win->h > fb_height) return 0;
-    if (win->type == WIN_TYPE_APP_GUI)
-        for (int i = 0; i < win->ui_count; i++)
-            if ((win->ui_elements[i].type & 0xFF) == 5) return 0;
-    return 1;
-}
-
-static uint32_t window_signature(int w, int is_top, int mouse_x, int mouse_y, int is_clicking) {
-    window_t* win = &windows[w];
-    uint32_t h = 2166136261u;
-
-    // Cornice, barra del titolo, targhetta
-    h = sig_u32(h, (uint32_t)win->w);
-    h = sig_u32(h, (uint32_t)win->h);
-    h = sig_u32(h, (uint32_t)win->type);
-    h = sig_u32(h, (uint32_t)win->is_maximized);
-    h = sig_u32(h, (uint32_t)is_top);
-    h = sig_u32(h, (uint32_t)win->icon_id);
-    h = sig_bytes(h, win->title, sizeof(win->title));
-    h = sig_bytes(h, &active_theme, sizeof(active_theme));
-
-    // I tre comandi della barra del titolo NON fanno parte della memoria: si
-    // disegnano sopra la copia a ogni fotogramma (vedi draw_live_controls).
-    // Se ci fossero, il loro cambiare aspetto al passaggio del mouse
-    // costringerebbe a ridisegnare da zero l'intera finestra.
-
-    if (win->type == WIN_TYPE_TERMINAL) {
-        h = sig_bytes(h, win->t_history, sizeof(win->t_history));
-        h = sig_bytes(h, win->t_buffer,  sizeof(win->t_buffer));
-        h = sig_u32(h, (uint32_t)win->t_head);
-        h = sig_u32(h, (uint32_t)win->t_len);
-        h = sig_u32(h, (uint32_t)win->t_cursor);
-        h = sig_u32(h, (uint32_t)win->t_scroll);
-        h = sig_u32(h, (uint32_t)(is_top && blink_counter < 50));
-
-        // Un'app in esecuzione nasconde la riga di comando
-        int running = 0;
-        for (int p = 1; p < MAX_PROCESSES; p++)
-            if (process_table[p].active &&
-                (process_table[p].linked_window == w || process_table[p].parent_window == w)) {
-                running = 1;
-                break;
-            }
-        h = sig_u32(h, (uint32_t)running);
-    } else {
-        h = sig_u32(h, (uint32_t)win->ui_count);
-        // Aree di testo: il loro testo vive nel kernel, fuori dagli elementi;
-        // il contatore di versione cambia a ogni modifica, cursore compreso.
-        for (int t = 0; t < TA_MAX; t++) h = sig_u32(h, win->ta[t].version);
-        h = sig_bytes(h, win->ui_elements, win->ui_count * (int)sizeof(win->ui_elements[0]));
-
-        int focus = (focused_window_id == w);
-        h = sig_u32(h, focus ? (uint32_t)focused_element_idx + 1 : 0);
-        // Posizione del cursore nella textbox: le frecce la spostano senza
-        // toccare il testo, quindi va nella firma a parte, altrimenti la
-        // finestra resterebbe con il cursore fermo dov'era.
-        h = sig_u32(h, focus ? (uint32_t)focused_cursor_pos : 0);
-        h = sig_u32(h, (uint32_t)(focus && blink_counter < 50));
-
-        // Solo la finestra in primo piano mostra i pulsanti premuti: per le
-        // altre il mouse e' irrilevante, anche se ci passa sopra durante un
-        // trascinamento. Includerlo le invaliderebbe a ogni fotogramma.
-        if (is_top && is_clicking && mouse_x >= win->x && mouse_x < win->x + win->w &&
-            mouse_y >= win->y && mouse_y < win->y + win->h) {
-            h = sig_u32(h, (uint32_t)(mouse_x - win->x));
-            h = sig_u32(h, (uint32_t)(mouse_y - win->y));
-        }
-    }
-    return h;
-}
-
-
-// ============================================================================
-// POSIZIONE DI STUDIO
-// Quando il contenuto di una finestra che sporge dal bordo cambia, la parte
-// fuori schermo non esiste nel backbuffer e non si potrebbe memorizzarla.
-// Allora la si disegna per un istante in una "posizione di studio", tutta
-// dentro lo schermo: si salva prima cio' che c'e' in quel punto, si disegna,
-// si memorizza, e si rimette tutto com'era. Poi la memoria viene copiata al
-// posto vero, tagliata dal bordo. Il margine SH_REACH tiene dentro anche
-// l'ombra, che viene disegnata insieme alla finestra.
-// ============================================================================
-static uint32_t* studio_buf = 0;
-static int studio_cap = 0;
-static int studio_x, studio_y, studio_w, studio_h;
-
-static int window_fully_visible(window_t* win) {
-    return win->x >= 0 && win->y >= 0 &&
-           win->x + win->w <= fb_width && win->y + win->h <= fb_height;
-}
-
-static int studio_save(int x, int y, int w, int h) {
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > fb_width)  w = fb_width - x;
-    if (y + h > fb_height) h = fb_height - y;
-    if (w <= 0 || h <= 0) return 0;
-
-    if (w * h > studio_cap) {
-        if (studio_buf) kfree(studio_buf);
-        studio_buf = (uint32_t*)kmalloc((size_t)w * h * 4);
-        studio_cap = studio_buf ? w * h : 0;
-        if (!studio_buf) return 0;
-    }
-    for (int r = 0; r < h; r++) {
-        uint32_t* src = &backbuffer[(y + r) * fb_width + x];
-        uint32_t* dst = &studio_buf[r * w];
-        for (int c = 0; c < w; c++) dst[c] = src[c];
-    }
-    studio_x = x; studio_y = y; studio_w = w; studio_h = h;
-    return 1;
-}
-
-static void studio_restore(void) {
-    for (int r = 0; r < studio_h; r++) {
-        uint32_t* src = &studio_buf[r * studio_w];
-        uint32_t* dst = &backbuffer[(studio_y + r) * fb_width + studio_x];
-        for (int c = 0; c < studio_w; c++) dst[c] = src[c];
-    }
-}
-
-// Copia la finestra appena disegnata dal backbuffer alla sua memoria
-static void cache_capture(window_t* win) {
-    if (!win->cache || win->cache_w != win->w || win->cache_h != win->h) {
-        if (win->cache) kfree(win->cache);
-        win->cache = (uint32_t*)kmalloc((size_t)win->w * win->h * 4);
-        win->cache_w = win->w;
-        win->cache_h = win->h;
-        win->cache_ok = 0;
-        if (!win->cache) return;     // memoria esaurita: si continua a disegnare dal vivo
-    }
-    // Si copiano solo le righe e le colonne che stanno nello schermo. Serve
-    // alla finestra massimizzata, la cui barra del titolo sale oltre il bordo
-    // alto: quelle righe restano sotto il pannello e non si vedono mai.
-    for (int r = 0; r < win->h; r++) {
-        int sy = win->y + r;
-        if (sy < 0 || sy >= fb_height) continue;
-        int c0 = 0, c1 = win->w;
-        if (win->x + c0 < 0)        c0 = -win->x;
-        if (win->x + c1 > fb_width) c1 = fb_width - win->x;
-        uint32_t* src = &backbuffer[sy * fb_width + win->x];
-        uint32_t* dst = &win->cache[r * win->w];
-        for (int c = c0; c < c1; c++) dst[c] = src[c];
-    }
-    win->cache_ok = 1;
-}
-
-
-// Pixel che la cornice lascia scoperti in alto, riga per riga (vedi i bordi
-// in draw_window). Sono trasparenti: nella memoria contengono lo sfondo del
-// momento della cattura, che spostando la finestra non e' piu' quello giusto.
-// Saltandoli si lascia vedere lo sfondo di questo fotogramma, gia' disegnato.
-// Se un giorno cambi la forma degli angoli in draw_window, aggiorna qui.
-static const int win_corner_inset[5] = { 5, 3, 2, 1, 1 };
-
-static void cache_blit(window_t* win) {
-    for (int r = 0; r < win->h; r++) {
-        int sy = win->y + r;
-        if (sy < 0 || sy >= fb_height) continue;          // riga fuori schermo
-
-        int c0 = 0, c1 = win->w;
-        if (r < 5) { c0 = win_corner_inset[r]; c1 = win->w - win_corner_inset[r]; }
-        // Taglio ai bordi sinistro e destro dello schermo
-        if (win->x + c0 < 0)        c0 = -win->x;
-        if (win->x + c1 > fb_width) c1 = fb_width - win->x;
-
-        uint32_t* src = &win->cache[r * win->w];
-        uint32_t* dst = &backbuffer[sy * fb_width + win->x];
-        for (int c = c0; c < c1; c++) dst[c] = src[c];
-    }
-}
-
-// Cio' che resta vivo sopra la finestra: particelle e mascotte del vassoio
-static void draw_window_overlays(window_t* win, int w) {
-    if (win->is_maximized || !window_tray_type(w)) return;
-    draw_tray_particles(win->x + 14, win->y + 27, w + 1);
-    if (mascot_host == w && !mascot_drag)
-        draw_mascot(mascot_seat_x(win), mascot_seat_y(win));
-}
-
-// ============================================================================
-// RIDIMENSIONAMENTO A CORNICE
-// Mentre si trascina l'angolo, la finestra resta com'e' (e quindi resta nella
-// sua memoria, costando quanto una copia) e sopra si disegna solo un filo che
-// mostra la misura nuova. Al rilascio la finestra cambia misura e si ridisegna
-// una volta sola. E' il modo in cui lo facevano Mac OS 9 e Windows 95.
-// ============================================================================
-static void frame_rect(int x, int y, int w, int h, uint32_t c, int a) {
-    if (w <= 0 || h <= 0) return;
-    for (int i = 0; i < w; i++) { blend_pixel(x + i, y, c, a); blend_pixel(x + i, y + h - 1, c, a); }
-    for (int j = 1; j < h - 1; j++) { blend_pixel(x, y + j, c, a); blend_pixel(x + w - 1, y + j, c, a); }
-}
-
-static int put_uint(char* s, int k, int v) {
-    char d[12];
-    int n = 0;
-    do { d[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 11);
-    while (n) s[k++] = d[--n];
-    return k;
-}
-
-static void draw_resize_frame(void) {
-    if (resizing_window < 0 || !windows[resizing_window].active) return;
-    int x = windows[resizing_window].x, y = windows[resizing_window].y;
-    int w = resize_frame_w, h = resize_frame_h;
-
-    // Doppio filo, scuro fuori e chiaro dentro: si vede su qualunque sfondo
-    frame_rect(x, y, w, h, 0xFF000000, 150);
-    frame_rect(x + 1, y + 1, w - 2, h - 2, 0xFFFFFFFF, 170);
-
-    // La misura, in una piccola etichetta scura nell'angolo in basso a destra
-    char s[24];
-    int k = put_uint(s, 0, w);
-    s[k++] = ' '; s[k++] = 'x'; s[k++] = ' ';
-    k = put_uint(s, k, h);
-    s[k] = '\0';
-
-    int tw = get_prop_string_width_bold(s);
-    int pw = tw + 14, ph = 20;
-    int px0 = x + w - pw - 10, py0 = y + h - ph - 10;
-    if (px0 < x + 6) px0 = x + 6;
-    if (py0 < y + 6) py0 = y + 6;
-
-    for (int py = py0; py < py0 + ph; py++)
-        for (int px = px0; px < px0 + pw; px++) {
-            int cov = rrect_coverage(px, py, px0, py0, pw, ph, 6);
-            if (cov > 0) blend_pixel(px, py, 0xFF000000, cov * 150 / 255);
-        }
-    draw_prop_string_bold(s, px0 + 7, py0 + 2, 0xFFFFFFFF);
-}
-
-
-void render_desktop(int mouse_x, int mouse_y, int is_clicking) {
-    // Mentre si ridimensiona, il tasto premuto serve alla cornice e non ai
-    // pulsanti. Considerarlo farebbe cambiare la firma della finestra a ogni
-    // movimento del cursore al suo interno, costringendola a ridisegnarsi di
-    // continuo proprio mentre si stringe la cornice.
-    if (resizing_window != -1) is_clicking = 0;
-    uint64_t perf_t0 = rdtsc64();
-    perf_calibrate();
-    perf_mark_t = perf_t0;
-    // =======================================================
-    // SFONDO DESKTOP (Tematizzato)
-    // =======================================================
-    draw_rect(0, 0, fb_width, fb_height, active_theme.desktop_bg);
-    perf_mark(0);   // sfondo
-
-    // --- CERCHIAMO LA FINESTRA IN PRIMO PIANO ---
-    
-    int top_app_win = global_active_win;
-
-    // Disegniamo le finestre dal fondo alla cima
-    for(int order_idx = MAX_WINDOWS -1; order_idx >= 0; order_idx--) {
-        int w = window_order[order_idx]; 
-        if (windows[w].active) {
-            window_t* win = &windows[w];
-            
-            // Salta il disegno se la finestra è minimizzata O ancora in inizializzazione
-            if (win->is_minimized || win->is_initializing) continue;
-
-            // MEMORIA DELLA FINESTRA: se nulla e' cambiato, si copia e basta.
-            // Durante il ridimensionamento la misura cambia a ogni fotogramma:
-            // memorizzare costringerebbe a riallocare di continuo, meglio di no.
-            int use_cache = window_cacheable(win);
-            uint32_t wsig = 0;
-            if (use_cache) {
-                wsig = window_signature(w, w == top_app_win, mouse_x, mouse_y, is_clicking);
-                if (win->cache_ok && win->cache && win->cache_w == win->w &&
-                    win->cache_h == win->h && win->cache_sig == wsig) {
-                    // Stessa regola del ridisegno: la massimizzata non ha ombra
-                    if (!win->is_maximized)
-                        draw_window_shadow(win->x, win->y, win->w, win->h);
-                    cache_blit(win);
-                    draw_live_controls(win, w, w == top_app_win, mouse_x, mouse_y, is_clicking);
-                    draw_window_overlays(win, w);
-                    continue;
-                }
-            }
-
-            // La finestra sporge e il suo contenuto e' cambiato: la si disegna
-            // nella posizione di studio. Il mouse si sposta insieme a lei, cosi'
-            // pulsanti premuti e passaggi del puntatore restano al loro posto.
-            int studio = 0;
-            int real_x = win->x, real_y = win->y;
-            int real_mx = mouse_x, real_my = mouse_y;
-            // La finestra massimizzata non va in studio: sporge solo dal bordo
-            // alto, sotto il pannello, e quelle righe non si vedono mai.
-            if (use_cache && !window_fully_visible(win) && !win->is_maximized) {
-                int tx = win->x, ty = win->y;
-                if (tx < 0) tx = 0;
-                if (ty < 0) ty = 0;
-                if (tx + win->w > fb_width)  tx = fb_width - win->w;
-                if (ty + win->h > fb_height) ty = fb_height - win->h;
-
-                if (studio_save(tx - SH_REACH, ty, win->w + 2 * SH_REACH, win->h + SH_REACH)) {
-                    studio = 1;
-                    mouse_x += tx - real_x;
-                    mouse_y += ty - real_y;
-                    win->x = tx;
-                    win->y = ty;
-                } else {
-                    use_cache = 0;    // memoria esaurita: si disegna dal vivo, come prima
-                }
-            }
-
-            if (win->type != WIN_TYPE_START_MENU) {
-                
-                // Controlliamo se questa specifica finestra è quella in cima
-                int is_top = (w == top_app_win); 
-                
-                // Questo ci serve per il drop shadow delle finestre
-                if (!win->is_maximized)
-                    draw_window_shadow(win->x, win->y, win->w, win->h);
-
-                // Passiamo l'informazione alla nostra funzione aggiornata
-                draw_window(win->x, win->y, win->w, win->h, is_top);
-                
-
-
-                // Icona, badge e titolo esistono solo a finestra normale: da
-                // massimizzata la barra del titolo scorre sotto il pannello.
-                if (!win->is_maximized) {
-                    // Il terminale tiene la sua icona; tutte le altre finestre
-                    // hanno il vassoio, appoggiato sulla stessa riga di base.
-                    if (win->type == WIN_TYPE_TERMINAL)
-                        draw_icon_16(win->icon_id, win->x + 6, win->y + 8);
-                    else
-                    {
-                        // Solo il vassoio, che e' statico e finisce in memoria.
-                        // Particelle e mascotte si disegnano dopo, sopra la copia.
-                        draw_tray(win->x + 14, win->y + 27, 0xFFC8C8C8, 0xFF6E6E6E);
-                    }
-
-                    int text_width_px = get_prop_string_width_bold(win->title);
-                    uint32_t dec_color = active_theme.titlebar_base;
-                    uint32_t border_color = 0xFFFFFFFF;
-
-                    int badge_x = win->x + 27;   // due pixel di respiro per il vassoio
-                    int badge_y = win->y + 5;
-                    int badge_w = text_width_px + 8;
-                    int badge_h = 22;
-
-                    draw_rect(badge_x + 2, badge_y, badge_w - 4, badge_h, border_color);
-                    draw_rect(badge_x, badge_y + 2, badge_w, badge_h - 4, border_color);
-                    draw_rect(badge_x + 2, badge_y + 1, badge_w - 4, badge_h - 2, dec_color);
-                    draw_rect(badge_x + 1, badge_y + 2, badge_w - 2, badge_h - 4, dec_color);
-                    draw_pixel(badge_x + 1, badge_y + 1, border_color);
-                    draw_pixel(badge_x + badge_w - 2, badge_y + 1, border_color);
-                    draw_pixel(badge_x + 1, badge_y + badge_h - 2, border_color);
-                    draw_pixel(badge_x + badge_w - 2, badge_y + badge_h - 2, border_color);
-
-                    draw_prop_string_bold(win->title, badge_x + 4, win->y + 8, 0xFF000000);
-
-                    // I tre comandi si disegnano dopo, sopra la copia memorizzata:
-                    // vedi draw_live_controls, alla fine di questo giro.
-                }
-
-            
-
-
-                // --- ANGOLO DI RIDIMENSIONAMENTO ---
-                
-                int res_x = win->x + win->w - 16;
-                int res_y = win->y + win->h - 16;
-                
-                uint32_t resize_color = is_top ? 0xFF808080 : 0xFF808080;
-                
-                // 1. Linee Esterne Nere (Accorciate da 16/14 a 12px per non tagliare la curva della finestra)
-                draw_rect(res_x + 14, res_y, 2, 12, 0xFF000000); // Destra
-                draw_rect(res_x, res_y + 14, 12, 2, 0xFF000000); // Basso
-                
-                // 2. Linee Interne Colorate (Accorciate in proporzione per incastrarsi)
-                draw_rect(res_x + 12, res_y, 2, 10, resize_color); // Destra
-                draw_rect(res_x, res_y + 12, 10, 2, resize_color); // Basso
-            }
-            // ----------------------------------------
-            
-            if (win->type == WIN_TYPE_TERMINAL) {
-                int term_x = win->x + 4;
-                int term_y = win->y + 32; // 4px (bordo) + 24px (barra) + 4px (spazio)
-                int term_w = win->w - 8;  // 4px a sinistra e 4px a destra
-                int term_h = win->h - 36; // 32px in alto e 4px in basso
-                draw_rect(term_x, term_y, term_w, term_h, 0xFF000000);
-                
-                
-                
-                // Calcoliamo quante righe visibili ci stanno magicamente in base all'altezza
-                // Abbiamo aumentato il margine inferiore (da 40 a 60) per ALZARE tutta l'area di stampa
-                int calc_vis_rows = (term_h - 60) / 14; 
-                if (calc_vis_rows > TERM_MAX_ROWS) calc_vis_rows = TERM_MAX_ROWS;
-                
-                
-                // ==========================================
-                // MOTORE DI IMPAGINAZIONE E SCROLL ASSOLUTO
-                // ==========================================
-                int max_chars_per_line = (term_w - 40) / 8;
-                if (max_chars_per_line < 10) max_chars_per_line = 10;
-                int max_visible_rows = (term_h - 60) / 14;
-
-                // 1. PRE-CALCOLO: Quante righe visive occupa ogni comando in memoria?
-                int row_vlines[TERM_MAX_ROWS];
-                int total_vlines = 0;
-                for (int r = 0; r < TERM_MAX_ROWS; r++) {
-                    int real_r = (win->t_head + r) % TERM_MAX_ROWS; // LETTURA CIRCOLARE
-                    
-                    if (win->t_history[real_r][0] == '\0') {
-                        row_vlines[real_r] = 0;
-                    } else {
-                        int lines = 0;
-                        char* str = win->t_history[real_r];
-                        int len = 0; while(str[len]) len++;
-                        int i = 0;
-                        while (i < len) {
-                            if (len - i <= max_chars_per_line) {
-                                lines++; break;
-                            } else {
-                                int bp = max_chars_per_line;
-                                while(bp > 0 && str[i+bp] != ' ') bp--;
-                                if (bp == 0) bp = max_chars_per_line;
-                                lines++; i += bp; if (str[i] == ' ') i++;
-                            }
-                        }
-                        row_vlines[real_r] = lines;
-                        total_vlines += lines;
-                    }
-                }
-
-                // 2. LOGICA SCROLLBAR PROPORZIONALE (Ora calcolata sulle righe VISIVE)
-                int max_scrl = total_vlines - max_visible_rows;
-                if (max_scrl < 0) max_scrl = 0;
-
-                // Auto-correzione
-                if (win->t_scroll > max_scrl) win->t_scroll = max_scrl;
-                if (win->t_scroll < 0) win->t_scroll = 0;
-
-                // Calcoliamo a quale "riga visiva assoluta" corrisponde la cima della finestra
-                int top_visible_line = 0;
-                if (total_vlines > max_visible_rows) {
-                    top_visible_line = total_vlines - max_visible_rows - win->t_scroll;
-                }
-
-                // 3. DISEGNO TESTO
-                int current_y = term_y + 10;
-                int drawn_rows = 0;
-                int current_vline = 0;
-
-                for (int r = 0; r < TERM_MAX_ROWS && drawn_rows < max_visible_rows; r++) {
-                    int real_r = (win->t_head + r) % TERM_MAX_ROWS; // LETTURA CIRCOLARE
-                    if (row_vlines[real_r] == 0) continue;
-
-                    char* str = win->t_history[real_r];
-                    int len = 0; while(str[len]) len++;
-                    int i = 0;
-
-                    while (i < len && drawn_rows < max_visible_rows) {
-                        int bp = len - i;
-                        if (bp > max_chars_per_line) {
-                            bp = max_chars_per_line;
-                            while(bp > 0 && str[i+bp] != ' ') bp--;
-                            if (bp == 0) bp = max_chars_per_line;
-                        }
-
-                        // Disegniamo solo se siamo scesi abbastanza da entrare nella "finestra visiva"
-                        if (current_vline >= top_visible_line) {
-                            char temp[150];
-                            for(int t=0; t<bp; t++) temp[t] = str[i+t];
-                            temp[bp] = '\0';
-                            
-                            draw_string(temp, term_x + 10, current_y, 0xFF00FF00, 1);
-                            current_y += 14;
-                            drawn_rows++;
-                        }
-
-                        current_vline++;
-                        i += bp;
-                        if (str[i] == ' ') i++;
-                    }
-                }
-
-                // 4. DISEGNO GRAFICA SCROLLBAR (Container Scavato Minimalista)
-                int sb_x = term_x + term_w - 20;
-                int sb_h = term_h;
-
-                // A. IL CANALE (Well) - Sfondo scavato tematizzato
-                draw_textfield(sb_x, term_y, 20, sb_h, active_theme.scrollbar_track);
-
-                // B. GLI INDICATORI DI SCORRIMENTO (Allineamento ottico corretto +1px a destra)
-                // Indicatore SU 
-                draw_rect(sb_x + 5, term_y + 9, 12, 2, 0xFF000000); 
-
-                // Indicatore GIU 
-                draw_rect(sb_x + 5, term_y + sb_h - 11, 12, 2, 0xFF000000);
-                
-
-
-                if (max_scrl > 0) {
-                    int track_h = sb_h - 40; 
-                    
-                    int thmb_h = (max_visible_rows * track_h) / total_vlines;
-                    if (thmb_h < 15) thmb_h = 15;
-                    if (thmb_h > track_h) thmb_h = track_h;
-
-                    int draggable_space = track_h - thmb_h;
-                    int y_offset = ((max_scrl - win->t_scroll) * draggable_space) / max_scrl;
-                    
-                    int thmb_y = term_y + 20 + y_offset;
-                    
-                    // =======================================================
-                    // SCROLLBAR THUMB (Stile Vetro Verticale Aqua Arrotondato)
-                    // =======================================================
-                    int t_x = sb_x + 2;
-                    int t_y = thmb_y;
-                    int t_w = 18; 
-                    int t_h = thmb_h;
-                    int half_w = t_w / 2;
-
-                    uint32_t thumb_color = active_theme.primary_color;   // Colore Base
-                    uint32_t line_color  = active_theme.secondary_color; // Colore Linee Scanalate
-                    uint32_t shadow = 0xFF575757;
-                    uint32_t border_out = 0xFF808080;
-
-                    uint32_t br = (thumb_color >> 16) & 0xFF;
-                    uint32_t bg = (thumb_color >> 8) & 0xFF;
-                    uint32_t bb = thumb_color & 0xFF;
-
-                    // A. LENTE BASE VERTICALE
-                    for (int col = 1; col < t_w - 1; col++) {
-                        uint32_t r, g, b;
-                        if (col <= half_w) {
-                            uint32_t darken = 15 - ((col * 15) / half_w); 
-                            r = br - ((br * darken) / 100);
-                            g = bg - ((bg * darken) / 100);
-                            b = bb - ((bb * darken) / 100);
-                        } else {
-                            uint32_t lighten = (((col - half_w) * 45) / (t_w - half_w)); 
-                            r = br + ((255 - br) * lighten / 100);
-                            g = bg + ((255 - bg) * lighten / 100);
-                            b = bb + ((255 - bb) * lighten / 100);
-                        }
-                        draw_rect(t_x + col, t_y + 1, 1, t_h - 2, 0xFF000000 | (r << 16) | (g << 8) | b);
-                    }
-
-                    // B. GRIP LINES (3 scanalature orizzontali al centro)
-                    int center_y = t_y + (t_h / 2);
-                    if (t_h > 15) { // Le disegniamo solo se il cursore è abbastanza alto
-                        draw_rect(t_x + 3, center_y - 3, t_w - 6, 1, line_color);
-                        draw_rect(t_x + 3, center_y,     t_w - 6, 1, line_color);
-                        draw_rect(t_x + 3, center_y + 3, t_w - 6, 1, line_color);
-                    }
-
-                    // C. AQUA GLARE VERTICALE (Riflesso a sinistra)
-                    for (int col = 2; col <= half_w; col++) {
-                        uint32_t white_mix = 75 - ((col * 50) / half_w); 
-                        for (int row = 1; row < t_h - 1; row++) {
-                            // Leggiamo cosa c'è "sotto" (Linee + Fondo) e applichiamo la luce
-                            uint32_t cp = backbuffer[(t_y + row) * fb_width + (t_x + col)];
-                            uint32_t cr = (cp >> 16) & 0xFF;
-                            uint32_t cg = (cp >> 8) & 0xFF;
-                            uint32_t cb = cp & 0xFF;
-                            
-                            uint32_t gr = cr + ((255 - cr) * white_mix / 100);
-                            uint32_t gg = cg + ((255 - cg) * white_mix / 100);
-                            uint32_t gb = cb + ((255 - cb) * white_mix / 100);
-                            draw_pixel(t_x + col, t_y + row, 0xFF000000 | (gr << 16) | (gg << 8) | gb);
-                        }
-                    }
-
-                    // D. BORDI E RIFLESSI INTERNI
-                    uint32_t il_r = br + ((255 - br) * 60 / 100);
-                    uint32_t il_g = bg + ((255 - bg) * 60 / 100);
-                    uint32_t il_b = bb + ((255 - bb) * 60 / 100);
-                    uint32_t inner_light = 0xFF000000 | (il_r << 16) | (il_g << 8) | il_b;
-
-                    draw_rect(t_x + 4, t_y, t_w - 8, 1, border_out);              
-                    draw_rect(t_x, t_y + 4, 1, t_h - 8, border_out);             
-                    draw_rect(t_x + 4, t_y + t_h - 1, t_w - 8, 1, shadow); 
-                    draw_rect(t_x + t_w - 1, t_y + 4, 1, t_h - 8, shadow); 
-
-                    draw_rect(t_x + 2, t_y + 1, t_w - 4, 1, inner_light);         
-                    draw_rect(t_x + 1, t_y + 2, 1, t_h - 4, inner_light);        
-                    draw_rect(t_x + 2, t_y + t_h - 2, t_w - 4, 1, shadow); 
-                    draw_rect(t_x + t_w - 2, t_y + 2, 1, t_h - 4, shadow); 
-
-                    // E. CURVATURE DEGLI ANGOLI (Anti-aliasing Aqua)
-                    
-                    // Top-Left (Luce incidente)
-                    draw_pixel(t_x + 2, t_y + 1, border_out); draw_pixel(t_x + 3, t_y + 1, border_out);
-                    draw_pixel(t_x + 1, t_y + 2, border_out); draw_pixel(t_x + 1, t_y + 3, border_out);
-                    draw_pixel(t_x + 2, t_y + 2, inner_light); 
-                    
-                    // Top-Right (Raccordo nell'ombra, usa 'shadow' per ammorbidire!)
-                    draw_pixel(t_x + t_w - 3, t_y + 1, border_out); draw_pixel(t_x + t_w - 4, t_y + 1, border_out);
-                    draw_pixel(t_x + t_w - 2, t_y + 2, shadow);     draw_pixel(t_x + t_w - 2, t_y + 3, shadow);
-                    draw_pixel(t_x + t_w - 3, t_y + 2, shadow);
-
-                    // Bottom-Left (Chiude la luce a sinistra)
-                    draw_pixel(t_x + 1, t_y + t_h - 3, border_out); draw_pixel(t_x + 1, t_y + t_h - 4, border_out);
-                    draw_pixel(t_x + 2, t_y + t_h - 2, shadow);     draw_pixel(t_x + 3, t_y + t_h - 2, shadow);
-                    draw_pixel(t_x + 2, t_y + t_h - 3, shadow); 
-
-                    // Bottom-Right (Chiude l'ombra a destra)
-                    draw_pixel(t_x + t_w - 2, t_y + t_h - 3, shadow); draw_pixel(t_x + t_w - 2, t_y + t_h - 4, shadow);
-                    draw_pixel(t_x + t_w - 3, t_y + t_h - 2, shadow); draw_pixel(t_x + t_w - 4, t_y + t_h - 2, shadow);
-                    draw_pixel(t_x + t_w - 3, t_y + t_h - 3, shadow);
-                    // =======================================================
-                    
-                    // SALVIAMO I DATI PER IL TRASCINAMENTO
-                    win->t_max_scrl = max_scrl;
-                    win->t_thumb_y = thmb_y;
-                    win->t_thumb_h = thmb_h;
-                } else {
-                    win->t_max_scrl = 0; // Scroll disattivato
-                }
-                
-
-
-                // =======================================================
-                // VERIFICA SE UN'APP STA GIRANDO IN QUESTO TERMINALE
-                // =======================================================
-                int app_running_here = 0;
-                for(int p=1; p<MAX_PROCESSES; p++) {
-                    if (process_table[p].active && (process_table[p].linked_window == w || process_table[p].parent_window == w)) {
-                        app_running_here = 1; break;
-                    }
-                }
-
-                // Disegniamo la riga di comando SOLO se il terminale è libero
-                if (!app_running_here) {
-                    draw_string("OS> ", term_x + 10, term_y + term_h - 30, 0xFFFFFFFF, 1);
-                    
-                    // --- SCORRIMENTO ORIZZONTALE DINAMICO DELL'INPUT ---
-                    int max_input_chars = (term_w - 60) / 8;
-                    int start_idx = 0;
-                    if (win->t_cursor >= max_input_chars) start_idx = win->t_cursor - max_input_chars + 1;
-                    
-                    char temp_cmd[256]; 
-                    int cmd_idx = 0;
-                    for(int i = start_idx; i < win->t_len && cmd_idx < max_input_chars; i++) {
-                        temp_cmd[cmd_idx++] = win->t_buffer[i];
-                    }
-                    temp_cmd[cmd_idx] = '\0';
-                    
-                    draw_string(temp_cmd, term_x + 42, term_y + term_h - 30, 0xFFFFFFFF, 1);
-
-                    // --- CURSORE A BLOCCO INTERATTIVO ---
-                    int is_top = (w == top_app_win); 
-                    if (is_top && blink_counter < 50) {
-                        int cursor_pos_visibile = win->t_cursor - start_idx;
-                        if (cursor_pos_visibile >= 0 && cursor_pos_visibile <= max_input_chars) {
-                            int cursor_x = term_x + 42 + (cursor_pos_visibile * 8);
-                            int cursor_y = term_y + term_h - 30;
-                            
-                            draw_rect(cursor_x, cursor_y - 1, 8, 10, 0xFFFFFFFF);
-                            if (win->t_cursor < win->t_len) {
-                                char char_under = win->t_buffer[win->t_cursor];
-                                char temp_str[2] = {char_under, '\0'};
-                                draw_string(temp_str, cursor_x, cursor_y, 0xFF000000, 1);
-                            }
-                        }
-                    }
-                }
-
-            }
-
-            else if (win->type == WIN_TYPE_START_MENU) {
-                render_start_menu(win, mouse_x, mouse_y);
-
-            }
-
-            else if (win->type == WIN_TYPE_APP_GUI) {
-                render_app_gui(win, w, top_app_win, mouse_x, mouse_y, is_clicking);
-            }
-            else if (win->type == WIN_TYPE_APP_MENU) {
-                render_app_menu(win, mouse_x, mouse_y);
-            }
-
-            // La finestra e' appena stata disegnata e nessuna di quelle sopra
-            // lo e' ancora: e' il momento giusto per memorizzarla.
-            if (use_cache) {
-                cache_capture(win);
-                win->cache_sig = wsig;
-            }
-
-            // Dallo studio al posto vero: si ripristina cio' che c'era sotto la
-            // posizione di studio, e si copia la finestra dove deve stare
-            if (studio) {
-                win->x = real_x;
-                win->y = real_y;
-                mouse_x = real_mx;
-                mouse_y = real_my;
-                studio_restore();
-                if (!win->is_maximized)
-                    draw_window_shadow(win->x, win->y, win->w, win->h);
-                cache_blit(win);
-            }
-            draw_live_controls(win, w, w == top_app_win, mouse_x, mouse_y, is_clicking);
-            draw_window_overlays(win, w);
-        }
-    }
-
-    // La barra dei menu resta sempre in vista: una finestra massimizzata si
-    // ferma sotto di essa invece di coprirla.
-    perf_mark(1);   // finestre
-    draw_top_panel();
-    draw_panel_menus(mouse_x, mouse_y);
-    //draw_perf_counter(); //contatore dei tempi di disegno
-
-    // I comandi della finestra massimizzata vivono nel pannello, quindi vanno
-    // tracciati dopo di esso.
-    if (top_app_win >= 0 && windows[top_app_win].active &&
-        !windows[top_app_win].is_minimized && windows[top_app_win].is_maximized) {
-        draw_window_controls(&windows[top_app_win], top_app_win, 1,
-                             mouse_x, mouse_y, is_clicking);
-    }
-
-
-    // Vassoio della barra superiore. Ordine: particelle, poi mascotte, poi
-    // vassoio. Le scintille restano dietro la testa, e il vassoio disegnato
-    // per ultimo copre il taglio del corpo: cosi' sembra seduta nella conca
-    // invece che mozzata a meta'.
-    if (panel_tray_active(global_active_win)) {
-        int tcx = panel_tray_cx();
-
-        draw_tray_particles(tcx, PANEL_TRAY_BASE, 50);
-
-        if (mascot_where() == 3 && !mascot_drag) {
-            gfx_clip_y1 = PANEL_TRAY_BASE;
-            draw_mascot(tcx - MASCOT_W / 2, PANEL_MASCOT_Y);
-            gfx_clip_y1 = 1 << 30;
-        }
-
-        draw_tray(tcx, PANEL_TRAY_BASE, 0xFFC8C8C8, 0xFF6E6E6E);
-    }
-
-    perf_mark(2);   // barra superiore
-    // Taskbar con orologio, info e bottoni delle app
-    render_taskbar(mouse_x, mouse_y, is_clicking);
-    perf_mark(3);   // taskbar
-
-
-    // Nuvola con percorso dell'eseguibile  
-    draw_resize_frame();
-    render_tooltip();
-
-    draw_mascot_tip();
-
-    // Animazione di minimizzazione
-    render_genie_animation();
-
-
-    // Barra di caricamento
-    render_progress_overlay();
-    // La tendina copre tutto: esce per ultima
-    draw_panel_dropdown(mouse_x, mouse_y);
-
-    // La mascotte trascinata vola sopra ogni cosa, pannello compreso
-    if (mascot_drag)
-        draw_mascot(mouse_x - mascot_grab_dx, mouse_y - mascot_grab_dy);
-    perf_mark(4);   // extra: nuvolette, animazioni, tendina, mascotte trascinata
-    swap_buffers();
-    perf_mark(5);   // swap
-    perf_record(perf_t0, rdtsc64());
-
-    // La freccia è rimasta sullo schermo durante lo swap.
-    // La riposizioniamo solo se nel frattempo il mouse si è spostato.
-    if (cursor_drawn_x != mouse_x || cursor_drawn_y != mouse_y) {
-        cursor_move(mouse_x, mouse_y);
-    }
-}
-
-
-
-
 
 // ==========================================
 // MOUSE PS/2
@@ -4669,6 +1241,7 @@ volatile uint8_t mouse_ring_tail = 0;   // lo avanza il ciclo principale
 
 void mouse_irq_handler(void) {
     uint8_t st = inb(0x64);
+    if (st == 0xFF) return;                     // no controller there (see the main loop)
 
     // Il byte e' davvero del mouse solo se il bit 5 e' acceso. Un tasto non va
     // toccato: e' della tastiera, che resta letta in polling.
@@ -4687,6 +1260,57 @@ void mouse_irq_handler(void) {
     outb(0x20, 0x20);
 }
 
+// Compone i pacchetti PS/2 del mouse, un byte alla volta (quelli del buffer ad
+// anello). Quando un pacchetto e' completo restituisce 1 e scrive spostamento
+// e pulsanti (bit 0 sinistro, 1 destro, 2 centrale); dy e' verso l'alto, come
+// lo manda il mouse. Il ciclo principale ne fa eventi per chi ha lo schermo.
+static int mouse_packet_add(uint8_t b, int* dx, int* dy, int* buttons) {
+    static uint8_t pkt[3];
+    static int n = 0;
+    pkt[n++] = b;
+
+    // RISINCRONIZZAZIONE: nel primo byte di ogni pacchetto il bit 3 vale
+    // sempre 1. Se durante un render lungo il buffer PS/2 perde un byte,
+    // senza questo controllo la sequenza resta sfasata per sempre e la
+    // freccia impazzisce.
+    if (n == 1 && !(pkt[0] & 0x08)) {
+        n = 0;   // byte spurio: scartato, restiamo allineati
+        return 0;
+    }
+    if (n < 3) return 0;
+    n = 0;
+
+    // GLI SPOSTAMENTI SONO NUMERI A 9 BIT: gli 8 bit bassi stanno nei
+    // byte 1 e 2, il SEGNO nei bit 4 (X) e 5 (Y) del primo byte.
+    // Leggerli come semplici int8_t funziona solo finche' il mouse si
+    // sposta di meno di 128 unita' per pacchetto: nei movimenti veloci
+    // il valore cambiava segno e la freccia saltava all'indietro,
+    // tanto che sembrava sparire.
+    uint8_t mflags = pkt[0];
+    *dx = pkt[1];
+    *dy = pkt[2];
+    if (mflags & 0x10) *dx -= 256;
+    if (mflags & 0x20) *dy -= 256;
+
+    // OVERFLOW (bit 6/7): il movimento era piu' ampio di quanto stia
+    // nel pacchetto. Invece di azzerarlo, e fermare la freccia, si
+    // prende il massimo nella direzione giusta.
+    if (mflags & 0x40) *dx = (mflags & 0x10) ? -255 : 255;
+    if (mflags & 0x80) *dy = (mflags & 0x20) ? -255 : 255;
+
+    *buttons = mflags & 0x07;
+    return 1;
+}
+
+static void k_exit_to(regs_t* r);
+static void k_take(void);
+// The mouse's IRQ with the kernel lock (see PROCESSORS)
+void mouse_entry(regs_t* r) {
+    k_take();
+    mouse_irq_handler();
+    k_exit_to(r);
+}
+
 // Stessa struttura del gestore del timer, ma senza cambio di processo
 __attribute__((naked)) void isr44_mouse() {
     asm volatile(
@@ -4695,7 +1319,9 @@ __attribute__((naked)) void isr44_mouse() {
         "push %es \n"
         "push %fs \n"
         "push %gs \n"
-        "call mouse_irq_handler \n"
+        "push %esp \n"
+        "call mouse_entry \n"
+        "add $4, %esp \n"
         "pop %gs \n"
         "pop %fs \n"
         "pop %es \n"
@@ -4706,1512 +1332,531 @@ __attribute__((naked)) void isr44_mouse() {
 }
 
 // ==========================================
-// DRIVER DISCO FISSO (ATA PIO MODE Sicuro)
+// BLOCK DEVICES
+// Every disk the system knows, in one list: the disk in memory (the
+// disk.img module GRUB loaded) and up to four ATA disks (primary and
+// secondary channel, master and slave). Each has its size, its model and a
+// write permission. On top of a disk sit its MBR partitions.
+// The root volume is where the system's ext2 lives: a disk, its first
+// sector and its size (the whole disk, or a partition), mounted by ext2.c
+// as ext2_root; ext2 reads and writes through blk_read and blk_write,
+// always inside the volume's bounds. Only the root volume can be written:
+// every other disk and partition is read-only, so a disk with another
+// system on it (the Eee PC) is never changed.
 // ==========================================
-// Ritorna 1 se pronto, 0 se errore o nessun disco
-int ata_wait_ready() {
-    int timeout = 100000;
-    while (--timeout) {
-        uint8_t status = inb(0x1F7);
-        // Se la porta risponde 0xFF significa che non c'è nessun disco attaccato
-        if (status == 0xFF) return 0; 
-        // BSY=0 e RDY=1: Il disco è pronto per parlare
-        if ((status & 0xC0) == 0x40) return 1; 
-    }
-    return 0; // Timeout: il disco si è bloccato
+#define DISK_MAX  5
+#define DISK_RAM  1
+#define DISK_ATA  2
+#define DISK_AHCI 3
+#define ATA_TIMEOUT 5000000          // status polls before giving up (seconds on real hardware)
+
+typedef struct {
+    int type;                        // DISK_RAM or DISK_ATA
+    uint16_t io, ctrl;               // ATA command and control ports
+    int slave;                       // 0 master, 1 slave
+    int channel;                     // 0 primary, 1 secondary
+    int lba48;                       // the disk understands 48-bit addresses
+    uint32_t sectors;                // size in 512-byte sectors
+    int writable;                    // writes allowed (only the root disk)
+    int target;                      // unlocked as an installation target (raw writes)
+    uint8_t* ram;                    // DISK_RAM: where it is
+    volatile uint32_t* port;         // DISK_AHCI: the port registers
+    uint8_t* dma;                    // DISK_AHCI: command list, FIS, table, bounce buffer
+    int ahci_index;                  // DISK_AHCI: port number
+    char model[41];
+} disk_t;
+
+static int ahci_transfer(disk_t* d, uint32_t lba, uint8_t* buf, int write, int flush);   // further down
+static int ahci_command(disk_t* d, uint8_t cmd, uint32_t lba, int write);
+
+static disk_t disks[DISK_MAX];
+static int disk_count = 0;
+
+#define PART_MAX 16
+typedef struct {
+    int disk;                        // index in disks[]
+    int number;                      // 1-4 primary, 5+ logical (as Linux counts them)
+    uint8_t type;                    // MBR type byte (0x07 NTFS, 0x0C FAT32, 0x83 Linux...)
+    int bootable;
+    uint32_t start, sectors;
+} part_t;
+
+static part_t parts[PART_MAX];
+static int part_count = 0;
+
+static int root_disk = -1;           // the root volume: disk, first sector, size
+static uint32_t root_start = 0, root_sectors = 0;
+static int root_part = -1;           // its partition, -1 if it is the whole disk
+
+// 400 ns: four reads of the control port, as the ATA standard asks after
+// selecting a drive
+static void ata_delay(disk_t* d) {
+    inb(d->ctrl); inb(d->ctrl); inb(d->ctrl); inb(d->ctrl);
 }
 
-
-// Interroga l'Hardware per scoprire Modello e Capienza del disco
-int ata_identify() {
-    // 1. Selezioniamo il disco primario (Master)
-    outb(0x1F6, 0xA0); 
-    
-    // 2. Azzeriamo i parametri come richiesto dallo standard ATA
-    outb(0x1F2, 0); outb(0x1F3, 0); outb(0x1F4, 0); outb(0x1F5, 0);
-    
-    // 3. Inviamo il comando IDENTIFY (0xEC)
-    outb(0x1F7, 0xEC);
-
-    // Leggiamo lo stato. Se è 0, non c'è nessun disco collegato
-    uint8_t status = inb(0x1F7);
-    if (status == 0) return 0; 
-
-    // 4. Aspettiamo che il disco smetta di essere occupato (BSY)
-    while ((inb(0x1F7) & 0x80) != 0);
-
-    // 5. Verifichiamo se ha risposto DRQ (Data Request) o ERR (Error)
-    while (1) {
-        status = inb(0x1F7);
-        if (status & 0x01) return 0; // Errore! Forse non è un disco ATA
-        if (status & 0x08) break;    // Dati pronti per essere letti!
-    }
-
-    // 6. Leggiamo i 256 pacchetti da 16-bit (512 byte in totale)
-    uint16_t identify_data[256] = {0}; 
-    for (int i = 0; i < 256; i++) {
-        identify_data[i] = inw(0x1F0);
-    }
-
-    // 7. ESTRAZIONE DATI: Settori Totali (Supporto LBA48 fino a 2 Terabyte)
-    // Controlliamo se il disco supporta LBA48 leggendo il bit 10 della parola 83
-    if (identify_data[83] & (1 << 10)) {
-        // LBA48: Leggiamo le parole 100 e 101
-        ata_drive_capacity_sectors = ((uint32_t)identify_data[101] << 16) | (uint32_t)identify_data[100];
-    } else {
-        // Fallback per dischi antichi: Vecchio LBA28
-        ata_drive_capacity_sectors = ((uint32_t)identify_data[61] << 16) | (uint32_t)identify_data[60];
-    }
-    
-    // (Settori / 2048) evita l'overflow a 32-bit dei dischi enormi
-    ata_drive_capacity_mb = ata_drive_capacity_sectors / 2048;
-
-    // 8. ESTRAZIONE DATI: Modello del disco (Dalla parola 27 alla 46)
-    // Lo standard ATA salva le lettere invertite a coppie! Dobbiamo swapparle.
-    int k = 0;
-    for (int i = 27; i <= 46; i++) {
-        ata_drive_model[k++] = (char)(identify_data[i] >> 8);   // Lettera a Sinistra
-        ata_drive_model[k++] = (char)(identify_data[i] & 0xFF); // Lettera a Destra
-    }
-    ata_drive_model[40] = '\0';
-
-    // Puliamo gli spazi vuoti alla fine del nome
-    for (int i = 39; i >= 0; i--) {
-        if (ata_drive_model[i] == ' ') ata_drive_model[i] = '\0';
-        else break;
-    }
-
-    return 1;
-}
-
-// Ritorna 1 se ha letto con successo, 0 altrimenti
-int ata_read_sector(uint32_t lba, uint8_t* buffer) {
-    // Se superiamo i 137 GB (0x0FFFFFFF), accendiamo la trazione integrale LBA48
-    int use_lba48 = (lba >= 0x0FFFFFFF);
-
-    // 1. Selezioniamo il disco
-    if (use_lba48) {
-        outb(0x1F6, 0x40); // LBA48 non usa i bit alti del LBA in questa porta
-    } else {
-        outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F)); 
-    }
-    
-    inb(0x1F7); inb(0x1F7); inb(0x1F7); inb(0x1F7); // Ritardo
-    if (!ata_wait_ready()) return 0;
-    
-    // 2. Invio dei byte alti (Solo per LBA48)
-    if (use_lba48) {
-        outb(0x1F2, 0); // Settori alti (0 perché leggiamo 1 solo settore)
-        outb(0x1F3, (uint8_t)(lba >> 24)); // LBA4
-        outb(0x1F4, 0); // LBA5 (Zero finché stiamo sotto i 2TB)
-        outb(0x1F5, 0); // LBA6
-    }
-    
-    // 3. Settiamo i parametri base (Per entrambi)
-    outb(0x1F2, 1); // Settori bassi (Vogliamo leggere 1 settore)
-    outb(0x1F3, (uint8_t)lba);
-    outb(0x1F4, (uint8_t)(lba >> 8));
-    outb(0x1F5, (uint8_t)(lba >> 16));
-    
-    // 4. Invia comando READ (Standard o Extended)
-    if (use_lba48) outb(0x1F7, 0x24); // READ SECTORS EXT
-    else outb(0x1F7, 0x20);           // READ SECTORS
-    
-    // 5. Aspettiamo che ci dica DRQ (Data Request)
-    int timeout = 100000;
-
-    while (--timeout) {
-        uint8_t status = inb(0x1F7);
-        if (status & 0x08) break; // Dati pronti
-        if (status & 0x01) return 0; // Errore hardware
-    }
-    if (timeout == 0) return 0;
-
-    // 6. Leggi i dati
-    uint16_t* ptr = (uint16_t*)buffer;
-    for (int i = 0; i < 256; i++) {
-        ptr[i] = inw(0x1F0);
-    }
-
-    if (show_progress_bar && progress_total > 0) {
-        progress_current += 512;
-        if (progress_current > progress_total) progress_current = progress_total;
-        
-        // Aggiorna la grafica solo ogni 64 KB (65536 byte) trasferiti
-        if (progress_current % 65536 == 0) render_desktop(mouse_x, mouse_y, is_clicking);
-    }
-
-    return 1; // Successo
-}
-
-// Ritorna 1 se ha scritto con successo, 0 altrimenti
-int ata_write_sector(uint32_t lba, uint8_t* buffer) {
-    int use_lba48 = (lba >= 0x0FFFFFFF);
-
-    if (use_lba48) outb(0x1F6, 0x40); 
-    else outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F)); 
-    
-    inb(0x1F7); inb(0x1F7); inb(0x1F7); inb(0x1F7); 
-    if (!ata_wait_ready()) return 0;
-
-    if (use_lba48) {
-        outb(0x1F2, 0); 
-        outb(0x1F3, (uint8_t)(lba >> 24)); 
-        outb(0x1F4, 0); outb(0x1F5, 0);
-    }
-    
-    outb(0x1F2, 1);
-    outb(0x1F3, (uint8_t)lba);
-    outb(0x1F4, (uint8_t)(lba >> 8));
-    outb(0x1F5, (uint8_t)(lba >> 16));
-    
-    // Comando "WRITE SECTORS" (0x30) o "EXT" (0x34)
-    if (use_lba48) outb(0x1F7, 0x34);
-    else outb(0x1F7, 0x30);
-    
-    // Aspettiamo che ci chieda i dati (DRQ bit = 1)
-    int timeout = 100000;
-
-    while (--timeout) {
-        uint8_t status = inb(0x1F7);
-        if (status & 0x08) break; 
-        if (status & 0x01) return 0; 
-    }
-    if (timeout == 0) return 0;
-
-    // SCRIVIAMO I DATI (256 istruzioni da 16-bit = 512 byte)
-    uint16_t* ptr = (uint16_t*)buffer;
-    for (int i = 0; i < 256; i++) {
-        outw(0x1F0, ptr[i]);
-    }
-
-    // Svuotiamo la cache del disco per sicurezza (Cache Flush = 0xE7)
-    outb(0x1F7, 0xE7);
-    ata_wait_ready();
-
-    if (show_progress_bar && progress_total > 0) {
-        progress_current += 512;
-        if (progress_current > progress_total) progress_current = progress_total;
-        
-        if (progress_current % 65536 == 0) render_desktop(mouse_x, mouse_y, is_clicking);
-    }
-    return 1;
-}
-
-
-// ==========================================
-// MOUNTING DEL FILE SYSTEM
-// ==========================================
-// Legge il Superblocco e calcola la divisione in "Quartieri" (Block Groups)
-int ext2_mount() {
-    uint8_t sector_buffer[512] = {0};
-    
-    // Il Superblocco inizia SEMPRE al byte 1024 del disco (LBA 2)
-    if (!ata_read_sector(2, sector_buffer)) return 0;
-    
-    ext2_superblock_t sb;
-    uint8_t* dst = (uint8_t*)&sb;
-    for(size_t i = 0; i < sizeof(ext2_superblock_t); i++) dst[i] = sector_buffer[i];
-    
-    if (sb.s_magic != 0xEF53) return 0; // Se non ha la firma magica, non è Ext2
-    
-    ext2_blocks_per_group = sb.s_blocks_per_group;
-    ext2_inodes_per_group = sb.s_inodes_per_group;
-    
-    // Calcoliamo quanti "Quartieri" ci sono arrotondando per eccesso
-    ext2_total_groups = (sb.s_blocks_count + ext2_blocks_per_group - 1) / ext2_blocks_per_group;
-    
-    // Per blocchi da 1024 byte, la Tabella dei Quartieri (BGDT) inizia nel Blocco 2 (LBA 4)
-    ext2_bgdt_lba = 4; 
-    
-    return 1;
-}
-
-
-// ==========================================
-// MOTORE DI SCRITTURA EXT2
-// ==========================================
-
-// Trova e prenota un Blocco Dati libero viaggiando su tutto il disco
-uint32_t ext2_allocate_block() {
-    uint8_t sector_buffer[512] = {0};
-    uint8_t bitmap_buffer[512] = {0};
-
-    // Cicliamo su TUTTI i Block Groups
-    for (uint32_t bg = 0; bg < ext2_total_groups; bg++) {
-        
-        // 1. Troviamo il descrittore di QUESTO specifico gruppo nella BGDT
-        // Ogni descrittore pesa 32 byte (in un settore da 512 ce ne stanno 16)
-        uint32_t bgdt_sector = ext2_bgdt_lba + ((bg * 32) / 512);
-        uint32_t bgdt_offset = (bg * 32) % 512;
-        
-        if (!ata_read_sector(bgdt_sector, sector_buffer)) continue;
-        
-        ext2_bg_desc_t bgd;
-        uint8_t* dst = (uint8_t*)&bgd;
-        for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[bgdt_offset + i];
-
-        // 2. Troviamo la mappa dei blocchi di questo gruppo
-        uint32_t bitmap_lba = bgd.bg_block_bitmap * 2;
-
-        // Un gruppo ha migliaia di blocchi, la sua bitmap occupa più di un settore!
-        uint32_t bitmap_sectors = (ext2_blocks_per_group + 4095) / 4096; 
-        
-        // Scansioniamo tutti i settori della bitmap di questo gruppo
-        for (uint32_t s = 0; s < bitmap_sectors; s++) {
-            if (!ata_read_sector(bitmap_lba + s, bitmap_buffer)) continue;
-
-            for (uint32_t byte_idx = 0; byte_idx < 512; byte_idx++) {
-                if (bitmap_buffer[byte_idx] != 0xFF) { // C'è spazio
-                    for (int bit = 0; bit < 8; bit++) {
-                        if (!(bitmap_buffer[byte_idx] & (1 << bit))) {
-                            
-                            // TROVATO Lo marchiamo occupato e salviamo
-                            bitmap_buffer[byte_idx] |= (1 << bit);
-                            ata_write_sector(bitmap_lba + s, bitmap_buffer);
-
-                            // Calcoliamo il numero finale del blocco
-                            // Blocco = (N. Gruppo * Blocchi per Gruppo) + (Offset nella mappa) + 1
-                            uint32_t block_num = (bg * ext2_blocks_per_group) + (s * 4096) + (byte_idx * 8) + bit + 1;
-                            return block_num;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return 0; // L'intero disco è completamente pieno
-}
-
-// Trova e prenota un Inode libero viaggiando su tutto il disco
-uint32_t ext2_allocate_inode() {
-    uint8_t sector_buffer[512] = {0};
-    uint8_t bitmap_buffer[512] = {0};
-
-    for (uint32_t bg = 0; bg < ext2_total_groups; bg++) {
-        uint32_t bgdt_sector = ext2_bgdt_lba + ((bg * 32) / 512);
-        uint32_t bgdt_offset = (bg * 32) % 512;
-        
-        if (!ata_read_sector(bgdt_sector, sector_buffer)) continue;
-        
-        ext2_bg_desc_t bgd;
-        uint8_t* dst = (uint8_t*)&bgd;
-        for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[bgdt_offset + i];
-
-        uint32_t bitmap_lba = bgd.bg_inode_bitmap * 2;
-        uint32_t bitmap_sectors = (ext2_inodes_per_group + 4095) / 4096; 
-        
-        for (uint32_t s = 0; s < bitmap_sectors; s++) {
-            if (!ata_read_sector(bitmap_lba + s, bitmap_buffer)) continue;
-
-            for (uint32_t byte_idx = 0; byte_idx < 512; byte_idx++) {
-                if (bitmap_buffer[byte_idx] != 0xFF) { 
-                    for (int bit = 0; bit < 8; bit++) {
-                        if (!(bitmap_buffer[byte_idx] & (1 << bit))) {
-                            
-                            bitmap_buffer[byte_idx] |= (1 << bit);
-                            ata_write_sector(bitmap_lba + s, bitmap_buffer);
-
-                            uint32_t inode_num = (bg * ext2_inodes_per_group) + (s * 4096) + (byte_idx * 8) + bit + 1;
-                            return inode_num;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return 0; 
-}
-
-// ==============================================================================
-// VFS CORE: TRADUTTORE DI BLOCCHI E GESTIONE INODE
-// ==============================================================================
-
-// Helper: Estrae la struttura Inode completa direttamente dal disco
-ext2_inode_t ext2_get_inode_struct(uint32_t inode_num) {
-    ext2_inode_t inode; uint8_t* out = (uint8_t*)&inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) out[i] = 0;
-    if (inode_num == 0) return inode;
-
-    uint8_t sector_buffer[512];
-    ata_read_sector(4, sector_buffer);
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-    
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    uint32_t inode_size = 128;
-    
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    uint32_t index = inode_num - 1;
-    ata_read_sector(inode_table_lba + ((index * inode_size) / 512), sector_buffer);
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) out[i] = sector_buffer[((index * inode_size) % 512) + i];
-
-    return inode;
-}
-
-// IL MOTORE VFS: Traduce un blocco logico (es. il 15° Kilobyte del file) nel vero Blocco Fisico Ext2 
-uint32_t ext2_get_phys_block(ext2_inode_t* inode, uint32_t logical_block) {
-    // 1. Blocchi Diretti
-    if (logical_block < 12) return inode->i_block[logical_block];
-    
-    // 2. Singolo Indiretto
-    if (logical_block < 268) {
-        uint8_t sec[1024];
-        ata_read_sector(inode->i_block[12] * 2, sec);
-        ata_read_sector(inode->i_block[12] * 2 + 1, sec + 512);
-        return ((uint32_t*)sec)[logical_block - 12];
-    }
-    
-    // 3. Doppio Indiretto
-    if (logical_block < 65804) {
-        uint32_t d_idx = logical_block - 268;
-        uint8_t sec[1024];
-        ata_read_sector(inode->i_block[13] * 2, sec);
-        ata_read_sector(inode->i_block[13] * 2 + 1, sec + 512);
-        uint32_t sub_block = ((uint32_t*)sec)[d_idx / 256]; // Troviamo la sub-rubrica
-        
-        ata_read_sector(sub_block * 2, sec);
-        ata_read_sector(sub_block * 2 + 1, sec + 512);
-        return ((uint32_t*)sec)[d_idx % 256]; // Estraiamo il blocco finale
+// Waits until the drive is not busy. With want_drq, also until it asks for
+// data. 0 on error, timeout or no drive.
+static int ata_wait(disk_t* d, int want_drq) {
+    for (int i = 0; i < ATA_TIMEOUT; i++) {
+        uint8_t st = inb(d->io + 7);
+        if (st == 0xFF) return 0;            // nothing on the bus
+        if (st & 0x80) continue;             // BSY
+        if (st & 0x21) return 0;             // ERR or DF
+        if (!want_drq) return 1;
+        if (st & 0x08) return 1;             // DRQ
     }
     return 0;
 }
 
-// ==============================================================================
-// IL PATH PARSER: Naviga l'albero delle directory e trova l'Inode di destinazione
-// ==============================================================================
-uint32_t ext2_resolve_path(const char* path) {
-    // 1. Controllo di base: accettiamo solo percorsi assoluti che partono dalla Root
-    if (path[0] != '/') return 0; 
-
-    uint8_t sector_buffer[512] = {0};
-
-    // 2. Leggiamo la BGDT per sapere dove si trova la Tabella degli Inode
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-
-    // Scopriamo la grandezza degli Inode formattati (128 o 256 byte)
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    // 3. INIZIO DEL VIAGGIO: Partiamo sempre dalla Root (Inode 2)
-    uint32_t current_inode_num = 2; 
-    int p_idx = 1; // Iniziamo a leggere la stringa dal carattere 1 (saltiamo il primo '/')
-
-    while (path[p_idx] != '\0') {
-        // A. Estraiamo la prossima cartella/file dal percorso (fino al prossimo slash)
-        char target_name[256];
-        int t_len = 0;
-        while (path[p_idx] != '/' && path[p_idx] != '\0' && t_len < 255) {
-            target_name[t_len++] = path[p_idx++];
-        }
-        target_name[t_len] = '\0';
-
-        // (Sicurezza: Se troviamo due slash di fila come "//", li ignoriamo)
-        if (t_len == 0) {
-            if (path[p_idx] == '/') p_idx++;
-            continue;
-        }
-
-        // B. Apriamo in RAM l'Inode Corrente
-        uint32_t index = current_inode_num - 1;
-        uint32_t sect_off = (index * inode_size) / 512;
-        uint32_t in_sect_off = (index * inode_size) % 512;
-
-        if (!ata_read_sector(inode_table_lba + sect_off, sector_buffer)) return 0;
-        
-        ext2_inode_t current_inode; dst = (uint8_t*)&current_inode;
-        for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[in_sect_off + i];
-
-        // C. L'Inode in cui siamo entrati è davvero una cartella (0x4000)?
-        if ((current_inode.i_mode & 0xF000) != 0x4000) return 0; 
-
-
-
-
-        // D. Apriamo il blocco dati della cartella e cerchiamo "target_name"
-        uint32_t dir_block_lba = current_inode.i_block[0] * 2;
-        uint8_t dir_buffer[1024]; // Nuovo buffer capiente
-        if (!ata_read_sector(dir_block_lba, dir_buffer)) return 0;
-        if (!ata_read_sector(dir_block_lba + 1, dir_buffer + 512)) return 0;
-
-        uint32_t offset = 0;
-        uint32_t next_inode_num = 0;
-
-        while (offset < 1024) { // Scansioniamo tutti i 1024 byte
-            ext2_dir_entry_t entry; uint8_t* edst = (uint8_t*)&entry;
-            for(size_t i = 0; i < sizeof(ext2_dir_entry_t); i++) {edst[i] = dir_buffer[offset + i];}
-            
-            if (entry.inode == 0 || entry.rec_len == 0) break;
-
-            char fname[256];
-            for (int k = 0; k < entry.name_len; k++) {fname[k] = dir_buffer[offset + 8 + k];}
-            
-            fname[entry.name_len] = '\0';
-
-            // Confrontiamo i nomi
-            int match = 1;
-            for(int k = 0; k <= entry.name_len; k++) {
-                if (fname[k] != target_name[k]) { match = 0; break; }
-            }
-
-            // Memorizziamo l'Inode del prossimo passo e rompiamo il ciclo
-            if (match) {
-                next_inode_num = entry.inode;
-                break; 
-            }
-            offset += entry.rec_len; // Saltiamo al prossimo file nella cartella
-        }
-
-        // E. Il file/cartella non esiste
-        if (next_inode_num == 0) return 0; 
-
-        // F. Preparazione per il prossimo giro: saltiamo dentro la nuova cartella
-        current_inode_num = next_inode_num;
-        if (path[p_idx] == '/') p_idx++; // Saltiamo lo slash separatore
+// One sector in PIO mode, read or written
+static int ata_transfer(disk_t* d, uint32_t lba, uint8_t* buf, int write, int flush) {
+    int ext = d->lba48 && lba >= 0x0FFFFFFF;
+    uint8_t sel = (uint8_t)((ext ? 0x40 : (0xE0 | ((lba >> 24) & 0x0F))) | (d->slave << 4));
+    outb(d->io + 6, sel);
+    ata_delay(d);
+    if (!ata_wait(d, 0)) return 0;
+    if (ext) {
+        outb(d->io + 2, 0);
+        outb(d->io + 3, (uint8_t)(lba >> 24));
+        outb(d->io + 4, 0);
+        outb(d->io + 5, 0);
     }
-
-    // 4. ARRIVO: Se siamo usciti dal ciclo sani e salvi, abbiamo in mano la destinazione!
-    return current_inode_num;
-}
-
-
-
-// Controlla se un file o cartella esiste già nella Root (Ritorna 1 se esiste, 0 se libero)
-int ext2_exists(const char* target_name) {
-    uint8_t sector_buffer[512] = {0};
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    if (!ata_read_sector(inode_table_lba, sector_buffer)) return 0;
-
-    ext2_inode_t root_inode; dst = (uint8_t*)&root_inode;
-    
-    // Proviamo a leggere l'Inode 2 assumendo che la grandezza sia 128 byte
-    for(size_t i=0; i<128; i++) dst[i] = sector_buffer[128 + i];
-    
-    // Se non è una cartella (0x4000), significa che mke2fs ha formattato a 256 byte
-    if ((root_inode.i_mode & 0xF000) != 0x4000) {
-        for(size_t i=0; i<256; i++) dst[i] = sector_buffer[256 + i];
-    }
-
-    if ((root_inode.i_mode & 0xF000) == 0x4000) {
-        uint8_t dir_buffer[1024]; 
-        if (ata_read_sector(root_inode.i_block[0] * 2, dir_buffer) && 
-            ata_read_sector((root_inode.i_block[0] * 2) + 1, dir_buffer + 512)) {
-            
-            uint32_t offset = 0;
-            while (offset < 1024) { // Scansioniamo tutto
-                ext2_dir_entry_t entry; uint8_t* edst = (uint8_t*)&entry;
-                for(size_t i = 0; i < sizeof(ext2_dir_entry_t); i++) {edst[i] = dir_buffer[offset + i];}
-                if (entry.inode == 0 || entry.rec_len == 0) break;
-
-                char fname[256];
-                for (int k = 0; k < entry.name_len; k++) {fname[k] = dir_buffer[offset + 8 + k];}
-                
-                
-                fname[entry.name_len] = '\0';
-
-                int match = 1;
-                for(int k = 0; k <= entry.name_len; k++) {
-                    if (fname[k] != target_name[k]) { match = 0; break; }
-                }
-                if (match) return 1; // IL NOME è GIà PRESO
-
-                offset += entry.rec_len;
-            }
+    outb(d->io + 2, 1);
+    outb(d->io + 3, (uint8_t)lba);
+    outb(d->io + 4, (uint8_t)(lba >> 8));
+    outb(d->io + 5, (uint8_t)(lba >> 16));
+    outb(d->io + 7, write ? (ext ? 0x34 : 0x30) : (ext ? 0x24 : 0x20));
+    if (!ata_wait(d, 1)) return 0;
+    uint16_t* w = (uint16_t*)buf;
+    if (write) {
+        for (int i = 0; i < 256; i++) outw(d->io, w[i]);
+        if (!ata_wait(d, 0)) return 0;
+        if (flush) {
+            outb(d->io + 7, 0xE7);           // FLUSH CACHE
+            if (!ata_wait(d, 0)) return 0;
         }
-    }
-    return 0; // Il nome è libero
-}
-
-
-// Scrive un nuovo file di testo nel percorso specificato
-int ext2_write_file(const char* full_path, const char* data, uint32_t file_size) {
-    // 1. SPLIT DEL PERCORSO: Separare cartella madre e nome file
-    char parent_path[256];
-    char filename[256];
-    int last_slash = -1;
-    int len = 0;
-    
-    while(full_path[len] != '\0' && len < 255) {
-        if (full_path[len] == '/') last_slash = len;
-        len++;
-    }
-    if (last_slash == -1 || len == 1) return 0; // Percorso non valido
-    
-    // Estraiamo la cartella madre
-    if (last_slash == 0) { 
-        parent_path[0] = '/'; parent_path[1] = '\0';
     } else {
-        for(int i=0; i<last_slash; i++) parent_path[i] = full_path[i];
-        parent_path[last_slash] = '\0';
+        for (int i = 0; i < 256; i++) w[i] = inw(d->io);
     }
-    
-    // Estraiamo il nome del file
-    int f_idx = 0;
-    for(int i=last_slash+1; i<len; i++) filename[f_idx++] = full_path[i];
-    filename[f_idx] = '\0';
-    if (f_idx == 0) return 0; // Nessun nome file
-
-    // 2. RISOLUZIONE DELLA CARTELLA MADRE
-    uint32_t parent_inode_num = ext2_resolve_path(parent_path);
-    if (parent_inode_num == 0) return -2; // Errore: Cartella madre inesistente
-
-    uint8_t sector_buffer[512] = {0};
-    uint8_t dir_buffer[1024] = {0};
-
-    // Lettura BGDT
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    // 3. LEGGIAMO LA CARTELLA MADRE E CERCHIAMO DUPLICATI
-    uint32_t p_index = parent_inode_num - 1;
-    uint32_t p_sect_off = (p_index * inode_size) / 512;
-    uint32_t p_in_sect_off = (p_index * inode_size) % 512;
-
-    ata_read_sector(inode_table_lba + p_sect_off, sector_buffer);
-    ext2_inode_t parent_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&parent_inode)[i] = sector_buffer[p_in_sect_off + i];
-    
-    if ((parent_inode.i_mode & 0xF000) != 0x4000) return -2; // Non è una cartella
-
-    uint32_t dir_block_lba = parent_inode.i_block[0] * 2;
-    ata_read_sector(dir_block_lba, dir_buffer);
-    ata_read_sector(dir_block_lba + 1, dir_buffer + 512);
-
-    uint32_t offset = 0;
-    uint32_t insert_offset = 0;
-    uint32_t real_len_to_shrink = 0;
-
-    while (offset < 1024) {
-        ext2_dir_entry_t entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&entry)[i] = dir_buffer[offset + i];
-        if (entry.inode == 0 || entry.rec_len == 0) break;
-
-        char fname[256];
-        for(int k=0; k<entry.name_len; k++) fname[k] = dir_buffer[offset + 8 + k];
-        fname[entry.name_len] = '\0';
-
-        // Controllo Duplicato in questa cartella
-        int match = 1;
-        if (entry.name_len != f_idx) match = 0;
-        else {
-            for(int k=0; k<f_idx; k++) { if (fname[k] != filename[k]) { match = 0; break; } }
-        }
-        if (match) return -1; // DUPLICATO
-
-        uint32_t real_len = 8 + entry.name_len;
-        if (real_len % 4 != 0) real_len += 4 - (real_len % 4);
-
-        if (entry.rec_len > real_len + 16) {
-            insert_offset = offset;
-            real_len_to_shrink = real_len;
-        }
-        offset += entry.rec_len;
-    }
-
-    if (insert_offset == 0 && offset > 0) return 0; // Spazio esaurito
-
-
-    // 4. CREAZIONE FISICA E ALLOCAZIONE (Sblocco DOPPIO INDIRETTO: ~64 MB)
-    if (file_size == 0) file_size = 1; 
-    
-    uint32_t MAX_EXT2_SIZE = 67383296;
-    if (file_size > MAX_EXT2_SIZE) file_size = MAX_EXT2_SIZE;
-
-    uint32_t num_blocks = (file_size + 1023) / 1024;
-    uint32_t direct_count = (num_blocks > 12) ? 12 : num_blocks;
-    uint32_t single_count = (num_blocks > 12) ? ((num_blocks - 12 > 256) ? 256 : num_blocks - 12) : 0;
-    uint32_t double_count = (num_blocks > 268) ? (num_blocks - 268) : 0;
-
-    uint32_t direct_blocks[12] = {0};
-    uint32_t single_indirect_list_block = 0;
-    uint32_t double_indirect_list_block = 0;
-
-    // PREVENZIONE STACK OVERFLOW: Allochiamo i grandi buffer nell'Heap
-    uint8_t* io_buf = (uint8_t*)kmalloc(1024);
-    uint32_t* single_pointers = (uint32_t*)kmalloc(1024);
-    uint32_t* double_master_pointers = (uint32_t*)kmalloc(1024);
-    uint32_t* sub_pointers = (uint32_t*)kmalloc(1024);
-
-    if (!io_buf || !single_pointers || !double_master_pointers || !sub_pointers) {
-        if(io_buf) {kfree(io_buf);}
-        if(single_pointers) {kfree(single_pointers);}
-        if(double_master_pointers) {kfree(double_master_pointers);}
-        if(sub_pointers) {kfree(sub_pointers);}
-        return 0; // RAM esaurita
-    }
-    for(int i=0; i<256; i++) { single_pointers[i]=0; double_master_pointers[i]=0; sub_pointers[i]=0; }
-
-    // A. ALLOCAZIONE BLOCCHI DIRETTI
-    for (uint32_t b = 0; b < direct_count; b++) {
-        direct_blocks[b] = ext2_allocate_block();
-        if (direct_blocks[b] == 0) break; // Disco Pieno
-        uint32_t offset = b * 1024;
-        for(int i = 0; i < 1024; i++) {io_buf[i] = (data && offset + i < file_size) ? data[offset + i] : 0;}
-        ata_write_sector(direct_blocks[b] * 2, io_buf);
-        ata_write_sector((direct_blocks[b] * 2) + 1, io_buf + 512);
-    }
-
-    // B. ALLOCAZIONE SINGOLO INDIRETTO
-    if (single_count > 0) {
-        single_indirect_list_block = ext2_allocate_block();
-        for (uint32_t b = 0; b < single_count; b++) {
-            single_pointers[b] = ext2_allocate_block();
-            uint32_t offset = (12 + b) * 1024;
-            for(int i = 0; i < 1024; i++) {io_buf[i] = (data && offset + i < file_size) ? data[offset + i] : 0;}
-            ata_write_sector(single_pointers[b] * 2, io_buf);
-            ata_write_sector((single_pointers[b] * 2) + 1, io_buf + 512);
-        }
-        ata_write_sector(single_indirect_list_block * 2, (uint8_t*)single_pointers);
-        ata_write_sector((single_indirect_list_block * 2) + 1, ((uint8_t*)single_pointers) + 512);
-    }
-
-    // C. ALLOCAZIONE DOPPIO INDIRETTO
-    if (double_count > 0) {
-        double_indirect_list_block = ext2_allocate_block();
-        uint32_t blocks_written = 0;
-        uint32_t master_idx = 0;
-
-        while (blocks_written < double_count && master_idx < 256) {
-            double_master_pointers[master_idx] = ext2_allocate_block();
-            for(int i=0; i<256; i++) sub_pointers[i] = 0; 
-            
-            uint32_t sub_idx = 0;
-            while (sub_idx < 256 && blocks_written < double_count) {
-                sub_pointers[sub_idx] = ext2_allocate_block();
-                uint32_t offset = (268 + blocks_written) * 1024;
-                for(int i = 0; i < 1024; i++) {io_buf[i] = (data && offset + i < file_size) ? data[offset + i] : 0;}
-                ata_write_sector(sub_pointers[sub_idx] * 2, io_buf);
-                ata_write_sector((sub_pointers[sub_idx] * 2) + 1, io_buf + 512);
-                
-                sub_idx++;
-                blocks_written++;
-            }
-            ata_write_sector(double_master_pointers[master_idx] * 2, (uint8_t*)sub_pointers);
-            ata_write_sector((double_master_pointers[master_idx] * 2) + 1, ((uint8_t*)sub_pointers) + 512);
-            master_idx++;
-        }
-        ata_write_sector(double_indirect_list_block * 2, (uint8_t*)double_master_pointers);
-        ata_write_sector((double_indirect_list_block * 2) + 1, ((uint8_t*)double_master_pointers) + 512);
-    }
-
-    // PULIZIA RAM KERNEL
-    kfree(io_buf); kfree(single_pointers); kfree(double_master_pointers); kfree(sub_pointers);
-
-
-
-    uint32_t new_inode = ext2_allocate_inode();
-    if (new_inode == 0) return 0;
-
-    // 5. CARTA D'IDENTITà (INODE) DEL NUOVO FILE MULTI-BLOCCO
-    uint32_t n_index = new_inode - 1;
-    uint32_t n_sect_off = (n_index * inode_size) / 512;
-    uint32_t n_in_sect_off = (n_index * inode_size) % 512;
-
-    ata_read_sector(inode_table_lba + n_sect_off, sector_buffer);
-    
-    ext2_inode_t new_file_inode;
-    for(size_t i = 0; i < sizeof(ext2_inode_t); i++) ((uint8_t*)&new_file_inode)[i] = 0;
-    new_file_inode.i_mode = 0x81A4; 
-    new_file_inode.i_size = file_size;   
-    new_file_inode.i_links_count = 1; 
-    
-    // Calcoliamo l'ingombro reale in settori sul disco (inclusi i blocchi rubrica)
-    uint32_t meta_blocks = 0;
-    if (single_count > 0) meta_blocks += 1;
-    if (double_count > 0) {
-        meta_blocks += 1; // La Master-Rubrica
-        meta_blocks += ((double_count + 255) / 256); // Le Sub-Rubriche
-    }
-    
-    new_file_inode.i_blocks = (num_blocks * 2) + (meta_blocks * 2); 
-    
-    // Agganciamo i blocchi all'Inode
-    for(uint32_t b = 0; b < direct_count; b++) new_file_inode.i_block[b] = direct_blocks[b];
-    if (single_count > 0) new_file_inode.i_block[12] = single_indirect_list_block;
-    if (double_count > 0) new_file_inode.i_block[13] = double_indirect_list_block;
-
-
-
-
-
-    for(size_t i = 0; i < sizeof(ext2_inode_t); i++) sector_buffer[n_in_sect_off + i] = ((uint8_t*)&new_file_inode)[i];
-    ata_write_sector(inode_table_lba + n_sect_off, sector_buffer);
-
-    // 6. AGGIUNTA ALLA CARTELLA MADRE
-    ext2_dir_entry_t prev_entry;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&prev_entry)[i] = dir_buffer[insert_offset + i];
-    
-    uint16_t old_rec_len = prev_entry.rec_len;
-    prev_entry.rec_len = real_len_to_shrink;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[insert_offset + i] = ((uint8_t*)&prev_entry)[i];
-    
-    insert_offset += real_len_to_shrink;
-    
-    ext2_dir_entry_t new_entry;
-    new_entry.inode = new_inode;
-    new_entry.rec_len = old_rec_len - real_len_to_shrink;
-    new_entry.name_len = f_idx;
-    new_entry.file_type = 1; // 1 = FILE
-    
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[insert_offset + i] = ((uint8_t*)&new_entry)[i];
-    for(int i=0; i<f_idx; i++) dir_buffer[insert_offset + 8 + i] = filename[i]; 
-    
-    ata_write_sector(dir_block_lba, dir_buffer);
-
-    return 1; 
-}
-
-
-
-// Crea una nuova Directory seguendo il percorso! (Es: "/system/apps_data")
-int ext2_make_directory(const char* full_path) {
-    // 1. SPLIT DEL PERCORSO: Separare cartella madre e nuovo nome
-    char parent_path[256];
-    char new_dirname[256];
-    int last_slash = -1;
-    int len = 0;
-    
-    while(full_path[len] != '\0' && len < 255) {
-        if (full_path[len] == '/') last_slash = len;
-        len++;
-    }
-    if (last_slash == -1 || len == 1) return 0; // Errore: percorso non valido o solo '/'
-    
-    // Estraiamo la cartella madre
-    if (last_slash == 0) { // Es: "/apps" -> Madre = "/"
-        parent_path[0] = '/'; parent_path[1] = '\0';
-    } else {
-        for(int i=0; i<last_slash; i++) parent_path[i] = full_path[i];
-        parent_path[last_slash] = '\0';
-    }
-    
-    // Estraiamo il nuovo nome
-    int d_idx = 0;
-    for(int i=last_slash+1; i<len; i++) new_dirname[d_idx++] = full_path[i];
-    new_dirname[d_idx] = '\0';
-    if (d_idx == 0) return 0; // Nessun nome fornito
-
-    // 2. RISOLUZIONE DELLA CARTELLA MADRE
-    uint32_t parent_inode_num = 2; // Root di default
-    if (parent_path[0] == '/' && parent_path[1] == '\0') {
-        parent_inode_num = 2;
-    } else {
-        parent_inode_num = ext2_resolve_path(parent_path);
-        if (parent_inode_num == 0) return -2; // Errore: Cartella madre inesistente!
-    }
-
-    uint8_t sector_buffer[512] = {0};
-    uint8_t dir_buffer[1024] = {0}; // Usiamo un buffer separato per i dati della cartella
-
-    // Leggiamo la BGDT
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    
-    // Grandezza Inode
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    // 3. LEGGIAMO LA CARTELLA MADRE E CERCHIAMO DUPLICATI
-    uint32_t p_index = parent_inode_num - 1;
-    uint32_t p_sect_off = (p_index * inode_size) / 512;
-    uint32_t p_in_sect_off = (p_index * inode_size) % 512;
-
-    ata_read_sector(inode_table_lba + p_sect_off, sector_buffer);
-    ext2_inode_t parent_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&parent_inode)[i] = sector_buffer[p_in_sect_off + i];
-    
-    if ((parent_inode.i_mode & 0xF000) != 0x4000) return -2; // Non è una cartella
-
-    uint32_t dir_block_lba = parent_inode.i_block[0] * 2;
-    ata_read_sector(dir_block_lba, dir_buffer);
-    ata_read_sector(dir_block_lba + 1, dir_buffer + 512);
-
-    uint32_t offset = 0;
-    uint32_t insert_offset = 0;
-    uint32_t real_len_to_shrink = 0;
-
-    // Analizziamo la cartella madre per trovare spazio vuoto e assicurarci che il nome sia libero
-    while (offset < 1024) {
-        ext2_dir_entry_t entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&entry)[i] = dir_buffer[offset + i];
-        if (entry.inode == 0 || entry.rec_len == 0) break;
-
-        char fname[256];
-        for(int k=0; k<entry.name_len; k++) fname[k] = dir_buffer[offset + 8 + k];
-        fname[entry.name_len] = '\0';
-
-        // Controllo Duplicato 
-        int match = 1;
-        if (entry.name_len != d_idx) match = 0;
-        else {
-            for(int k=0; k<d_idx; k++) { if (fname[k] != new_dirname[k]) { match = 0; break; } }
-        }
-        if (match) return -1; // IL NOME è GIà PRESO
-
-        uint32_t real_len = 8 + entry.name_len;
-        if (real_len % 4 != 0) real_len += 4 - (real_len % 4);
-
-        if (entry.rec_len > real_len + 16) {
-            insert_offset = offset;
-            real_len_to_shrink = real_len;
-        }
-        offset += entry.rec_len;
-    }
-
-    if (insert_offset == 0 && offset > 0) return 0; // Nessuno spazio libero!
-
-
-    // 4. CREAZIONE FISICA: ALLOCAZIONE
-    uint32_t new_block = ext2_allocate_block();
-    uint32_t new_inode = ext2_allocate_inode();
-    if (new_block == 0 || new_inode == 0) return 0;
-
-    // 5. SCRIVIAMO '.' e '..' NEL NUOVO BLOCCO
-    for(int i=0; i<512; i++) {sector_buffer[i] = 0;}
-    
-    ext2_dir_entry_t dot;
-    dot.inode = new_inode; dot.rec_len = 12; dot.name_len = 1; dot.file_type = 2;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) sector_buffer[i] = ((uint8_t*)&dot)[i];
-    sector_buffer[8] = '.';
-
-    ext2_dir_entry_t dotdot;
-    dotdot.inode = parent_inode_num; // Ora punta alla vera cartella madre
-    dotdot.rec_len = 1012; dotdot.name_len = 2; dotdot.file_type = 2;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) sector_buffer[12 + i] = ((uint8_t*)&dotdot)[i];
-    sector_buffer[20] = '.'; sector_buffer[21] = '.';
-
-    ata_write_sector(new_block * 2, sector_buffer);
-    for(int i=0; i<512; i++) {sector_buffer[i] = 0;}
-    ata_write_sector((new_block * 2) + 1, sector_buffer);
-
-    // 6. CREIAMO LA CARTA D'IDENTITÀ (INODE) DELLA NUOVA CARTELLA
-    uint32_t n_index = new_inode - 1;
-    uint32_t n_sect_off = (n_index * inode_size) / 512;
-    uint32_t n_in_sect_off = (n_index * inode_size) % 512;
-
-    ata_read_sector(inode_table_lba + n_sect_off, sector_buffer);
-    
-    ext2_inode_t new_dir_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&new_dir_inode)[i] = 0;
-    new_dir_inode.i_mode = 0x41ED; 
-    new_dir_inode.i_size = 1024;   
-    new_dir_inode.i_links_count = 2; 
-    new_dir_inode.i_blocks = 2; 
-    new_dir_inode.i_block[0] = new_block; 
-
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) sector_buffer[n_in_sect_off + i] = ((uint8_t*)&new_dir_inode)[i];
-    ata_write_sector(inode_table_lba + n_sect_off, sector_buffer);
-
-    // 7. AGGIUNGIAMO IL NOME ALLA CARTELLA MADRE
-    ext2_dir_entry_t prev_entry;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&prev_entry)[i] = dir_buffer[insert_offset + i];
-    
-    uint16_t old_rec_len = prev_entry.rec_len;
-    prev_entry.rec_len = real_len_to_shrink;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[insert_offset + i] = ((uint8_t*)&prev_entry)[i];
-    
-    insert_offset += real_len_to_shrink;
-    
-    ext2_dir_entry_t new_entry;
-    new_entry.inode = new_inode;
-    new_entry.rec_len = old_rec_len - real_len_to_shrink;
-    new_entry.name_len = d_idx;
-    new_entry.file_type = 2; // 2 = DIRECTORY
-    
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[insert_offset + i] = ((uint8_t*)&new_entry)[i];
-    for(int i=0; i<d_idx; i++) dir_buffer[insert_offset + 8 + i] = new_dirname[i]; 
-    
-    ata_write_sector(dir_block_lba, dir_buffer);
-
-    return 1; 
-}
-
-
-
-// Legge un file dal disco usando il percorso assoluto e lo copia in memoria
-int ext2_read_file(const char* full_path, char* dest_buffer, int max_size, uint32_t* out_file_size) {
-    uint32_t target_inode_num = ext2_resolve_path(full_path);
-    if (target_inode_num == 0) return 0; 
-    
-    ext2_inode_t file_inode = ext2_get_inode_struct(target_inode_num);
-    if ((file_inode.i_mode & 0xF000) != 0x8000) return 0; // Deve essere un file
-    
-    uint32_t file_size = file_inode.i_size;
-    if (out_file_size) *out_file_size = file_size; 
-
-    if (max_size == 0) return 1; 
-
-    if (file_size > (uint32_t)max_size) file_size = max_size;
-    if (file_size == 0) return 1;
-
-    // VFS: Usiamo il traduttore di blocchi per leggere senza intasare la RAM
-    uint32_t total_blocks = (file_size + 1023) / 1024;
-    uint8_t* stream_buffer = (uint8_t*)kmalloc(1024); // Solo 1 KB richiesto dall'Heap
-    if (!stream_buffer) return 0;
-
-    uint32_t bytes_loaded = 0;
-    for (uint32_t logical_b = 0; logical_b < total_blocks; logical_b++) {
-        uint32_t p_src = ext2_get_phys_block(&file_inode, logical_b);
-        if (p_src == 0) break; // Corruzione file
-        
-        ata_read_sector(p_src * 2, stream_buffer);
-        ata_read_sector((p_src * 2) + 1, stream_buffer + 512);
-        
-        for (int i = 0; i < 1024 && bytes_loaded < file_size; i++) {
-            dest_buffer[bytes_loaded++] = stream_buffer[i];
-        }
-    }
-    
-    kfree(stream_buffer);
-    if (bytes_loaded < (uint32_t)max_size) dest_buffer[bytes_loaded] = '\0'; 
-    return 1; 
-}
-
-// Funzione di supporto per liberare in sicurezza un singolo blocco dati (Gestisce Bitmap enormi)
-void ext2_free_block_safe(uint32_t block_num, uint32_t block_bitmap_lba) {
-    if (block_num == 0) return;
-    uint32_t bit_offset = block_num - 1;
-    uint32_t sector_offset = (bit_offset / 8) / 512;
-    uint32_t byte_in_sector = (bit_offset / 8) % 512;
-    uint8_t bit_in_byte = bit_offset % 8;
-
-    uint8_t bitmap_sec[512];
-    if (ata_read_sector(block_bitmap_lba + sector_offset, bitmap_sec)) {
-        bitmap_sec[byte_in_sector] &= ~(1 << bit_in_byte);
-        ata_write_sector(block_bitmap_lba + sector_offset, bitmap_sec);
-    }
-}
-
-// Elimina un file: nasconde il nome, libera i blocchi e ricicla l'Inode
-int ext2_delete_file(const char* full_path) {
-    // 1. SPLIT DEL PERCORSO: Separare cartella madre e nome file
-    char parent_path[256];
-    char filename[256];
-    int last_slash = -1;
-    int len = 0;
-    
-    while(full_path[len] != '\0' && len < 255) {
-        if (full_path[len] == '/') last_slash = len;
-        len++;
-    }
-    if (last_slash == -1 || len == 1) return 0; // Percorso non valido
-
-    if (last_slash == 0) { 
-        parent_path[0] = '/'; parent_path[1] = '\0';
-    } else {
-        for(int i=0; i<last_slash; i++) parent_path[i] = full_path[i];
-        parent_path[last_slash] = '\0';
-    }
-    
-    int f_idx = 0;
-    for(int i=last_slash+1; i<len; i++) filename[f_idx++] = full_path[i];
-    filename[f_idx] = '\0';
-    if (f_idx == 0) return 0;
-
-    // 2. RISOLUZIONE DELLA CARTELLA MADRE
-    uint32_t parent_inode_num = ext2_resolve_path(parent_path);
-    if (parent_inode_num == 0) return 0; // Errore: Cartella madre inesistente
-
-    uint8_t sector_buffer[512] = {0};
-    uint8_t dir_buffer[1024] = {0};
-
-    // Leggiamo la BGDT per sapere dove sono le Mappe e le Tabelle
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-    
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    uint32_t block_bitmap_lba = bgd.bg_block_bitmap * 2;
-    uint32_t inode_bitmap_lba = bgd.bg_inode_bitmap * 2;
-
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    // 3. APRIAMO LA CARTELLA MADRE E CERCHIAMO IL FILE
-    uint32_t p_index = parent_inode_num - 1;
-    uint32_t p_sect_off = (p_index * inode_size) / 512;
-    uint32_t p_in_sect_off = (p_index * inode_size) % 512;
-
-    if (!ata_read_sector(inode_table_lba + p_sect_off, sector_buffer)) return 0;
-    
-    ext2_inode_t parent_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&parent_inode)[i] = sector_buffer[p_in_sect_off + i];
-    
-    if ((parent_inode.i_mode & 0xF000) != 0x4000) return 0; // Non è una cartella
-
-    uint32_t dir_block_lba = parent_inode.i_block[0] * 2;
-    if (!ata_read_sector(dir_block_lba, dir_buffer)) return 0;
-
-    uint32_t offset = 0;
-    uint32_t prev_offset = 0; 
-    uint32_t target_inode_num = 0;
-    uint32_t entry_rec_len = 0;
-
-    while (offset < 1024) {
-        ext2_dir_entry_t entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&entry)[i] = dir_buffer[offset + i];
-        
-        // SICUREZZA EXTRA: Usciamo subito se la chain è corrotta
-        if (entry.inode == 0 || entry.rec_len == 0) break;
-
-        char fname[256];
-        for (int k = 0; k < entry.name_len; k++) fname[k] = dir_buffer[offset + 8 + k];
-        fname[entry.name_len] = '\0';
-        
-        int match = 1;
-        if (entry.name_len != f_idx) match = 0;
-        else {
-            for(int k=0; k<f_idx; k++) { if (fname[k] != filename[k]) { match = 0; break; } }
-        }
-
-        if (match) {
-            target_inode_num = entry.inode;
-            entry_rec_len = entry.rec_len;
-            break; 
-        }
-        prev_offset = offset;
-        offset += entry.rec_len;
-    }
-    
-    // SE IL FILE NON ESISTE, IL DISCO NON VIENE TOCCATO
-    if (target_inode_num == 0) return 0; 
-
-    // 4. LEGGERE L'INODE DEL FILE E VERIFICARE I PERMESSI
-    uint32_t index = target_inode_num - 1;
-    uint32_t sect_off = (index * inode_size) / 512;
-    uint32_t in_sect_off = (index * inode_size) % 512;
-    
-    uint8_t temp_buffer[512]; 
-    if (!ata_read_sector(inode_table_lba + sect_off, temp_buffer)) return 0;
-    
-    ext2_inode_t target_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&target_inode)[i] = temp_buffer[in_sect_off + i];
-
-    if ((target_inode.i_mode & 0xF000) == 0x4000) {
-        return -1; // Sicurezza: è una directory, blocca tutto
-    }
-
-    // 5. Prevenzione corruzione
-    // A. Azzeriamo l'Inode dell'entry bersaglio (Questo dice a e2fsck/e2cp che il file è davvero morto)
-    ext2_dir_entry_t target_entry;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&target_entry)[i] = dir_buffer[offset + i];
-    target_entry.inode = 0; // IL COLPO DI GRAZIA
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[offset + i] = ((uint8_t*)&target_entry)[i];
-
-    // B. Estendiamo l'entry precedente per fargli inghiottire lo spazio
-    if (prev_offset != offset) { 
-        ext2_dir_entry_t prev_entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&prev_entry)[i] = dir_buffer[prev_offset + i];
-        
-        prev_entry.rec_len += entry_rec_len; 
-        
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[prev_offset + i] = ((uint8_t*)&prev_entry)[i];
-    }
-    
-    // Unico punto in cui modifichiamo la cartella sul disco
-    ata_write_sector(dir_block_lba, dir_buffer);
-    
-    
-    // ===============================================
-    // LIBERIAMO I BLOCCHI (Diretti, Indiretti e Doppi) E L'INODE NELLA BITMAP
-    // ===============================================
-    // 1. Blocchi Diretti (0-11)
-    for (int b = 0; b < 12; b++) ext2_free_block_safe(target_inode.i_block[b], block_bitmap_lba);
-
-    
-
-    // 2. Singolo Indiretto (Blocco 12)
-    if (target_inode.i_block[12] != 0) {
-        uint32_t* ind_ptrs = (uint32_t*)kmalloc(1024);
-        if (ind_ptrs) {
-            ata_read_sector(target_inode.i_block[12] * 2, (uint8_t*)ind_ptrs);
-            ata_read_sector((target_inode.i_block[12] * 2) + 1, ((uint8_t*)ind_ptrs) + 512);
-            for (int ib = 0; ib < 256; ib++) {ext2_free_block_safe(ind_ptrs[ib], block_bitmap_lba);}
-            kfree(ind_ptrs);
-        }
-        ext2_free_block_safe(target_inode.i_block[12], block_bitmap_lba); 
-    }
-
-    // 3. Doppio Indiretto (Blocco 13)
-    if (target_inode.i_block[13] != 0) {
-        uint32_t* mast_ptrs = (uint32_t*)kmalloc(1024);
-        uint32_t* sub_ptrs = (uint32_t*)kmalloc(1024);
-        if (mast_ptrs && sub_ptrs) {
-            ata_read_sector(target_inode.i_block[13] * 2, (uint8_t*)mast_ptrs);
-            ata_read_sector((target_inode.i_block[13] * 2) + 1, ((uint8_t*)mast_ptrs) + 512);
-            for (int m = 0; m < 256; m++) {
-                if (mast_ptrs[m] != 0) {
-                    ata_read_sector(mast_ptrs[m] * 2, (uint8_t*)sub_ptrs);
-                    ata_read_sector((mast_ptrs[m] * 2) + 1, ((uint8_t*)sub_ptrs) + 512);
-                    for (int s = 0; s < 256; s++) {ext2_free_block_safe(sub_ptrs[s], block_bitmap_lba);}
-                    ext2_free_block_safe(mast_ptrs[m], block_bitmap_lba);
-                }
-            }
-        }
-        if(mast_ptrs) kfree(mast_ptrs);
-        if(sub_ptrs) kfree(sub_ptrs);
-        ext2_free_block_safe(target_inode.i_block[13], block_bitmap_lba);
-    }
-
-
-
-    // 4. Infine, liberiamo l'Inode stesso
-    uint8_t bitmap_buffer[512];
-    if (ata_read_sector(inode_bitmap_lba, bitmap_buffer)) {
-        uint32_t byte_idx = (target_inode_num - 1) / 8;
-        uint8_t bit = (target_inode_num - 1) % 8;
-        bitmap_buffer[byte_idx] &= ~(1 << bit);
-        ata_write_sector(inode_bitmap_lba, bitmap_buffer);
-    }
-    
-
-    return 1; 
-}
-
-
-// ==============================================================================
-// MOTORE DI DISTRUZIONE RICORSIVA EXT2 (Non reversibile)
-// ==============================================================================
-
-// Funzione interna che vaporizza un Inode e tutto ciò che contiene
-void ext2_wipe_inode(uint32_t target_inode_num) {
-    if (target_inode_num == 0) return;
-
-    // Usiamo kmalloc per non intasare lo Stack del Kernel durante la ricorsione
-    uint8_t* sector_buffer = (uint8_t*)kmalloc(512);
-    if (!sector_buffer) return;
-
-    if (!ata_read_sector(4, sector_buffer)) { kfree(sector_buffer); return; }
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    uint32_t block_bitmap_lba = bgd.bg_block_bitmap * 2;
-    uint32_t inode_bitmap_lba = bgd.bg_inode_bitmap * 2;
-
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    uint32_t index = target_inode_num - 1;
-    uint32_t sect_off = (index * inode_size) / 512;
-    uint32_t in_sect_off = (index * inode_size) % 512;
-
-    if (!ata_read_sector(inode_table_lba + sect_off, sector_buffer)) { kfree(sector_buffer); return; }
-    ext2_inode_t target_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&target_inode)[i] = sector_buffer[in_sect_off + i];
-
-    // ===============================================
-    // SE E' UNA CARTELLA, LA SVUOTIAMO RICORSIVAMENTE
-    // ===============================================
-    if ((target_inode.i_mode & 0xF000) == 0x4000) {
-        uint8_t* dir_buffer = (uint8_t*)kmalloc(1024); // Raddoppiato
-        if (dir_buffer) {
-            for (int b = 0; b < 12; b++) {
-                if (target_inode.i_block[b] == 0) break;
-                uint32_t dir_lba = target_inode.i_block[b] * 2;
-                
-                // Leggiamo entrambi i settori del blocco in un colpo solo
-                if (ata_read_sector(dir_lba, dir_buffer) && ata_read_sector(dir_lba + 1, dir_buffer + 512)) {
-                    uint32_t offset = 0;
-                    while (offset < 1024) {
-                        ext2_dir_entry_t entry;
-                        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&entry)[i] = dir_buffer[offset + i];
-                        if (entry.inode == 0 || entry.rec_len == 0) break;
-
-                        char fname[256];
-                        for (int k = 0; k < entry.name_len; k++) fname[k] = dir_buffer[offset + 8 + k];
-                        fname[entry.name_len] = '\0';
-
-                        int is_dot = (entry.name_len == 1 && fname[0] == '.');
-                        int is_dotdot = (entry.name_len == 2 && fname[0] == '.' && fname[1] == '.');
-
-                        if (!is_dot && !is_dotdot) {
-                            ext2_wipe_inode(entry.inode);
-                        }
-                        offset += entry.rec_len;
-                    }
-                }
-            }
-            kfree(dir_buffer);
-        }
-    }
-
-    // ===============================================
-    // LIBERIAMO I BLOCCHI (Diretti, Indiretti e Doppi) E L'INODE NELLA BITMAP
-    // ===============================================
-    // 1. Blocchi Diretti (0-11)
-    for (int b = 0; b < 12; b++) ext2_free_block_safe(target_inode.i_block[b], block_bitmap_lba);
-
-    // 2. Singolo Indiretto (Blocco 12)
-    if (target_inode.i_block[12] != 0) {
-        uint32_t* ind_ptrs = (uint32_t*)kmalloc(1024);
-        if (ind_ptrs) {
-            ata_read_sector(target_inode.i_block[12] * 2, (uint8_t*)ind_ptrs);
-            ata_read_sector((target_inode.i_block[12] * 2) + 1, ((uint8_t*)ind_ptrs) + 512);
-            for (int ib = 0; ib < 256; ib++) {ext2_free_block_safe(ind_ptrs[ib], block_bitmap_lba);}
-            kfree(ind_ptrs);
-        }
-        ext2_free_block_safe(target_inode.i_block[12], block_bitmap_lba); 
-    }
-
-    // 3. Doppio Indiretto (Blocco 13)
-    if (target_inode.i_block[13] != 0) {
-        uint32_t* mast_ptrs = (uint32_t*)kmalloc(1024);
-        uint32_t* sub_ptrs = (uint32_t*)kmalloc(1024);
-        if (mast_ptrs && sub_ptrs) {
-            ata_read_sector(target_inode.i_block[13] * 2, (uint8_t*)mast_ptrs);
-            ata_read_sector((target_inode.i_block[13] * 2) + 1, ((uint8_t*)mast_ptrs) + 512);
-            for (int m = 0; m < 256; m++) {
-                if (mast_ptrs[m] != 0) {
-                    ata_read_sector(mast_ptrs[m] * 2, (uint8_t*)sub_ptrs);
-                    ata_read_sector((mast_ptrs[m] * 2) + 1, ((uint8_t*)sub_ptrs) + 512);
-                    for (int s = 0; s < 256; s++) {ext2_free_block_safe(sub_ptrs[s], block_bitmap_lba);}
-                    ext2_free_block_safe(mast_ptrs[m], block_bitmap_lba);
-                }
-            }
-        }
-        if(mast_ptrs) kfree(mast_ptrs);
-        if(sub_ptrs) kfree(sub_ptrs);
-        ext2_free_block_safe(target_inode.i_block[13], block_bitmap_lba);
-    }
-
-    // 4. Infine, liberiamo l'Inode stesso
-    uint8_t bitmap_buffer[512];
-    if (ata_read_sector(inode_bitmap_lba, bitmap_buffer)) {
-        uint32_t byte_idx = (target_inode_num - 1) / 8;
-        uint8_t bit = (target_inode_num - 1) % 8;
-        bitmap_buffer[byte_idx] &= ~(1 << bit);
-        ata_write_sector(inode_bitmap_lba, bitmap_buffer);
-    }
-
-    kfree(sector_buffer); // Pulizia RAM Kerne
-}
-
-// L'API Pubblica: Rimuove la cartella dall'albero Ext2 e scatena l'annientamento
-int ext2_remove_directory(const char* full_path) {
-    char parent_path[256];
-    char dirname[256];
-    int last_slash = -1;
-    int len = 0;
-
-    while(full_path[len] != '\0' && len < 255) {
-        if (full_path[len] == '/') last_slash = len;
-        len++;
-    }
-    if (last_slash == -1 || len <= 1) return 0; // Previene l'eliminazione della Root (/)
-
-    if (last_slash == 0) {
-        parent_path[0] = '/'; parent_path[1] = '\0';
-    } else {
-        for(int i=0; i<last_slash; i++) parent_path[i] = full_path[i];
-        parent_path[last_slash] = '\0';
-    }
-
-    int d_idx = 0;
-    for(int i=last_slash+1; i<len; i++) dirname[d_idx++] = full_path[i];
-    dirname[d_idx] = '\0';
-    if (d_idx == 0) return 0;
-
-    uint32_t parent_inode_num = ext2_resolve_path(parent_path);
-    if (parent_inode_num == 0) return 0;
-
-    uint8_t sector_buffer[512] = {0};
-    uint8_t dir_buffer[1024] = {0};
-
-    if (!ata_read_sector(4, sector_buffer)) return 0;
-    ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-    for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-
-    uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-    uint32_t inode_size = 128;
-    ata_read_sector(inode_table_lba, sector_buffer);
-    ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-    if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-    uint32_t p_index = parent_inode_num - 1;
-    uint32_t p_sect_off = (p_index * inode_size) / 512;
-    uint32_t p_in_sect_off = (p_index * inode_size) % 512;
-
-    if (!ata_read_sector(inode_table_lba + p_sect_off, sector_buffer)) return 0;
-    ext2_inode_t parent_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&parent_inode)[i] = sector_buffer[p_in_sect_off + i];
-    if ((parent_inode.i_mode & 0xF000) != 0x4000) return 0;
-
-    uint32_t dir_block_lba = parent_inode.i_block[0] * 2;
-    if (!ata_read_sector(dir_block_lba, dir_buffer)) return 0;
-
-    uint32_t offset = 0;
-    uint32_t prev_offset = 0;
-    uint32_t target_inode_num = 0;
-    uint32_t entry_rec_len = 0;
-
-    while (offset < 1024) {
-        ext2_dir_entry_t entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&entry)[i] = dir_buffer[offset + i];
-        if (entry.inode == 0 || entry.rec_len == 0) break;
-
-        char fname[256];
-        for (int k = 0; k < entry.name_len; k++) fname[k] = dir_buffer[offset + 8 + k];
-        fname[entry.name_len] = '\0';
-
-        int match = 1;
-        if (entry.name_len != d_idx) match = 0;
-        else {
-            for(int k=0; k<d_idx; k++) { if (fname[k] != dirname[k]) { match = 0; break; } }
-        }
-
-        if (match) {
-            target_inode_num = entry.inode;
-            entry_rec_len = entry.rec_len;
-            break;
-        }
-        prev_offset = offset;
-        offset += entry.rec_len;
-    }
-
-    if (target_inode_num == 0) return 0; 
-
-    // VERIFICA FINALE: Controlliamo che sia DAVVERO una cartella prima di distruggere
-    uint32_t index = target_inode_num - 1;
-    uint32_t sect_off = (index * inode_size) / 512;
-    uint32_t in_sect_off = (index * inode_size) % 512;
-
-    uint8_t temp_buffer[512];
-    if (!ata_read_sector(inode_table_lba + sect_off, temp_buffer)) return 0;
-
-    ext2_inode_t target_inode;
-    for(size_t i=0; i<sizeof(ext2_inode_t); i++) ((uint8_t*)&target_inode)[i] = temp_buffer[in_sect_off + i];
-
-    if ((target_inode.i_mode & 0xF000) != 0x4000) {
-        return -1; // ERRORE: L'utente sta provando a usare rmdir su un file (.txt, .edxi)
-    }
-
-    // SCUCIAMO IL NOME DALLA CARTELLA MADRE E AZZERIAMO L'INODE
-    ext2_dir_entry_t target_entry;
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&target_entry)[i] = dir_buffer[offset + i];
-    target_entry.inode = 0; // IL COLPO DI GRAZIA
-    for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[offset + i] = ((uint8_t*)&target_entry)[i];
-
-    if (prev_offset != offset) {
-        ext2_dir_entry_t prev_entry;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) ((uint8_t*)&prev_entry)[i] = dir_buffer[prev_offset + i];
-        prev_entry.rec_len += entry_rec_len;
-        for(size_t i=0; i<sizeof(ext2_dir_entry_t); i++) dir_buffer[prev_offset + i] = ((uint8_t*)&prev_entry)[i];
-    }
-    ata_write_sector(dir_block_lba, dir_buffer);
-
-    // INNESCHIAMO LA BOMBA RICORSIVA
-    ext2_wipe_inode(target_inode_num);
-
     return 1;
 }
 
-
-
-// Motore di Copia VFS a Flusso Continuo (Consuma solo 1KB di RAM, zero limiti di file)
-int ext2_copy_file(const char* src_path, const char* dest_path) {
-    // 0. CONTROLLO LUCCHETTO
-    if (vfs_lock == 1) return -6; // Codice Errore: DISCO OCCUPATO
-    
-    uint32_t src_size = 0;
-    
-    // 1. Otteniamo la grandezza senza caricare il file
-    if (!ext2_read_file(src_path, NULL, 0, &src_size)) return -3;
-    if (src_size == 0) return -4; // File vuoto, nulla da copiare
-    
-    // 2. Risolviamo l'Inode sorgente
-    uint32_t src_inode_num = ext2_resolve_path(src_path);
-    if (!src_inode_num) return -3;
-
-
-    // DA QUI IN POI, NESSUN ALTRO PUÒ TOCCARE IL DISCO
-    vfs_lock = 1;
-
-    // 3. PRE-ALLOCAZIONE! Creiamo il file di destinazione vuoto (pieno di zeri)
-    int alloc_res = ext2_write_file(dest_path, NULL, src_size);
-    if (alloc_res != 1) { vfs_lock = 0; return alloc_res; } // Sblocchiamo in caso di errore
-    
-    uint32_t dest_inode_num = ext2_resolve_path(dest_path);
-
-    // 4. Carichiamo in RAM le carte d'identità dei due file
-    ext2_inode_t src_inode = ext2_get_inode_struct(src_inode_num);
-    ext2_inode_t dest_inode = ext2_get_inode_struct(dest_inode_num);
-
-    // 5. Setup Grafica
-    if (src_size > 131072) {
-        show_progress_bar = 1;
-        progress_total = src_size * 2; 
-        progress_current = 0;
-    } else show_progress_bar = 0;
-
-    // =======================================================
-    // IL MOTORE VFS (STREAMING CHUNKING)
-    // =======================================================
-    uint32_t total_blocks = (src_size + 1023) / 1024;
-    uint8_t* stream_buffer = (uint8_t*)kmalloc(1024); // SOLO 1 KB DI RAM
-    if (!stream_buffer) { vfs_lock = 0; return -5; } // Sblocchiamo in caso di errore OOM
-
-    // Copiamo fisicamente 1 Kilobyte alla volta, seguendo il labirinto dei puntatori
-    for (uint32_t logical_b = 0; logical_b < total_blocks; logical_b++) {
-        
-        // La Pietra di Rosetta ci rivela l'indirizzo fisico reale
-        uint32_t p_src = ext2_get_phys_block(&src_inode, logical_b);
-        uint32_t p_dest = ext2_get_phys_block(&dest_inode, logical_b);
-
-        if (p_src == 0 || p_dest == 0) break; // Sicurezza corruzione
-
-        // Legge 1024 byte dalla sorgente
-        ata_read_sector(p_src * 2, stream_buffer);
-        ata_read_sector((p_src * 2) + 1, stream_buffer + 512);
-
-        // Scrive 1024 byte nella destinazione
-        ata_write_sector(p_dest * 2, stream_buffer);
-        ata_write_sector((p_dest * 2) + 1, stream_buffer + 512);
+// A sector of disk i: 1 on success
+static int disk_read(int i, uint32_t lba, uint8_t* buf) {
+    if (i < 0 || i >= disk_count || lba >= disks[i].sectors) return 0;
+    disk_t* d = &disks[i];
+    if (d->type == DISK_RAM) {
+        const uint32_t* src = (const uint32_t*)(d->ram + lba * 512);
+        uint32_t* dst = (uint32_t*)buf;
+        for (int k = 0; k < 128; k++) dst[k] = src[k];
+        return 1;
     }
-    
-    kfree(stream_buffer);
-    show_progress_bar = 0;
-
-    // OPERAZIONE FINITA: TOGLIAMO IL LUCCHETTO
-    vfs_lock = 0;
-    return 1; 
+    if (d->type == DISK_AHCI) return ahci_transfer(d, lba, buf, 0, 0);
+    return ata_transfer(d, lba, buf, 0, 0);
 }
 
+// INSTALLING. A disk becomes an installation target only on request
+// (disk_unlock: never the system's disk, never the one in memory); then
+// raw writes may go anywhere on it, without flushing the disk cache after
+// every sector (a real hard disk would take ages), and disk_flush at the
+// end makes sure everything reached the platter.
+static int disk_unlock(int i) {
+    if (i < 0 || i >= disk_count || i == root_disk || disks[i].type == DISK_RAM) return -1;
+    disks[i].target = 1;
+    return 0;
+}
+
+static int disk_write_raw(int i, uint32_t lba, const uint8_t* buf) {
+    if (i < 0 || i >= disk_count || lba >= disks[i].sectors || !disks[i].target) return 0;
+    disk_t* d = &disks[i];
+    if (d->type == DISK_AHCI) return ahci_transfer(d, lba, (uint8_t*)buf, 1, 0);
+    if (d->type == DISK_ATA)  return ata_transfer(d, lba, (uint8_t*)buf, 1, 0);
+    return 0;
+}
+
+int blk_flush(int i);
+static int disk_flush(int i) {
+    if (i < 0 || i >= disk_count || !disks[i].target) return 0;
+    return blk_flush(i);
+}
+
+// What ext2 uses (ext2.c): sectors of any disk. Writes go only to the
+// root disk (writable) or to an installation target (unlocked), without a
+// cache flush per sector: ext2 flushes once at the end of each operation.
+int blk_read(int disk, uint32_t lba, uint8_t* buf) { return disk_read(disk, lba, buf); }
+
+int blk_write(int i, uint32_t lba, const uint8_t* buf) {
+    if (i < 0 || i >= disk_count || lba >= disks[i].sectors) return 0;
+    disk_t* d = &disks[i];
+    if (!d->writable && !d->target) return 0;
+    if (d->type == DISK_RAM) {
+        const uint32_t* src = (const uint32_t*)buf;
+        uint32_t* dst = (uint32_t*)(d->ram + lba * 512);
+        for (int k = 0; k < 128; k++) dst[k] = src[k];
+        return 1;
+    }
+    if (d->type == DISK_AHCI) return ahci_transfer(d, lba, (uint8_t*)buf, 1, 0);
+    return ata_transfer(d, lba, (uint8_t*)buf, 1, 0);
+}
+
+int blk_flush(int i) {
+    if (i < 0 || i >= disk_count || (!disks[i].writable && !disks[i].target)) return 0;
+    disk_t* d = &disks[i];
+    if (d->type == DISK_RAM) return 1;
+    if (d->type == DISK_AHCI) return ahci_command(d, 0xEA, 0, 0);
+    outb(d->io + 6, (uint8_t)(0xE0 | (d->slave << 4)));
+    ata_delay(d);
+    outb(d->io + 7, 0xE7);
+    return ata_wait(d, 0);
+}
+
+// The disk in memory (GRUB's disk.img module)
+static void disk_add_ram(uint8_t* ram, uint32_t sectors) {
+    if (disk_count >= DISK_MAX) return;
+    disk_t* d = &disks[disk_count++];
+    for (int k = 0; k < (int)sizeof(disk_t); k++) ((char*)d)[k] = 0;
+    d->type = DISK_RAM;
+    d->ram = ram;
+    d->sectors = sectors;
+    const char* m = "disk.img (in memory)";
+    for (int k = 0; m[k]; k++) d->model[k] = m[k];
+}
+
+// IDENTIFY on one of the four ATA positions: adds the disk if there is one.
+// CD and DVD drives (ATAPI) answer with a signature and are skipped.
+static void ata_probe(uint16_t io, uint16_t ctrl, int channel, int slave) {
+    if (disk_count >= DISK_MAX) return;
+    if (inb(io + 7) == 0xFF) return;                 // empty channel (floating bus)
+    disk_t t;
+    for (int k = 0; k < (int)sizeof(disk_t); k++) ((char*)&t)[k] = 0;
+    t.type = DISK_ATA; t.io = io; t.ctrl = ctrl; t.slave = slave; t.channel = channel;
+
+    outb(io + 6, (uint8_t)(0xA0 | (slave << 4)));
+    ata_delay(&t);
+    outb(io + 2, 0); outb(io + 3, 0); outb(io + 4, 0); outb(io + 5, 0);
+    outb(io + 7, 0xEC);                              // IDENTIFY
+    if (inb(io + 7) == 0) return;                    // no drive in this position
+    int i;
+    for (i = 0; i < ATA_TIMEOUT && (inb(io + 7) & 0x80); i++) ;
+    if (i == ATA_TIMEOUT) return;
+    if (inb(io + 4) || inb(io + 5)) return;          // ATAPI or SATA bridge: not a hard disk
+    if (!ata_wait(&t, 1)) return;
+
+    uint16_t id[256];
+    for (int k = 0; k < 256; k++) id[k] = inw(io);
+    t.lba48 = (id[83] & (1 << 10)) != 0;
+    if (t.lba48 && !id[102] && !id[103])
+        t.sectors = ((uint32_t)id[101] << 16) | id[100];
+    else if (t.lba48)
+        t.sectors = 0xFFFFFFFFu;                     // over 2 TB: the first 2 TB
+    else
+        t.sectors = ((uint32_t)id[61] << 16) | id[60];
+    if (!t.sectors) return;
+    // The model: 40 characters, two per word with the bytes swapped
+    for (int k = 0; k < 20; k++) {
+        t.model[2 * k]     = (char)(id[27 + k] >> 8);
+        t.model[2 * k + 1] = (char)(id[27 + k] & 0xFF);
+    }
+    t.model[40] = '\0';
+    for (int k = 39; k >= 0 && (t.model[k] == ' ' || !t.model[k]); k--) t.model[k] = '\0';
+    disks[disk_count++] = t;
+}
+
+// ==========================================
+// AHCI (SATA in AHCI mode, what almost every PC since 2008 uses)
+// Polling, no interrupts, one sector per command. Each port gets one 4 KB
+// page from the DMA heap (identity mapped: physical = virtual):
+//   +0     the command list (32 headers of 32 bytes; only slot 0 is used)
+//   +1024  the received FIS area (256 bytes)
+//   +2048  the command table: the command FIS, then one PRDT entry at +0x80
+//   +3072  a 512-byte bounce buffer: the disk only ever reads and writes
+//          here, never into an app's memory (whose addresses are virtual)
+// ==========================================
+#define AHCI_GHC   0x04
+#define AHCI_PI    0x0C
+#define PX_CLB     0x00
+#define PX_FB      0x08
+#define PX_IS      0x10
+#define PX_CMD     0x18
+#define PX_TFD     0x20
+#define PX_SIG     0x24
+#define PX_SSTS    0x28
+#define PX_SERR    0x30
+#define PX_CI      0x38
+#define PREG(d, r) ((d)->port[(r) / 4])
+
+// One command in slot 0: an H2D register FIS with cmd, lba and one sector,
+// the data in the bounce buffer. 1 on success.
+static int ahci_command(disk_t* d, uint8_t cmd, uint32_t lba, int write) {
+    uint8_t* cl  = d->dma;                 // command list
+    uint8_t* tbl = d->dma + 2048;          // command table
+    uint32_t buf = (uint32_t)(d->dma + 3072);
+    for (int i = 0; i < 32; i++) cl[i] = 0;
+    for (int i = 0; i < 0x90; i++) tbl[i] = 0;
+    // Header: FIS length 5 dwords, write flag (bit 6), one PRDT entry
+    *(uint32_t*)(cl + 0) = 5 | (write ? (1u << 6) : 0) | (1u << 16);
+    *(uint32_t*)(cl + 8) = (uint32_t)tbl;
+    // The command FIS
+    tbl[0] = 0x27;                         // host to device
+    tbl[1] = 0x80;                         // it is a command
+    tbl[2] = cmd;
+    tbl[4] = (uint8_t)lba; tbl[5] = (uint8_t)(lba >> 8); tbl[6] = (uint8_t)(lba >> 16);
+    tbl[7] = 0x40;                         // LBA mode
+    tbl[8] = (uint8_t)(lba >> 24);
+    tbl[12] = (cmd == 0xEC || cmd == 0xEA) ? 0 : 1;   // one sector
+    // The PRDT entry: 512 bytes in the bounce buffer
+    *(uint32_t*)(tbl + 0x80) = buf;
+    *(uint32_t*)(tbl + 0x8C) = 511;
+
+    for (int i = 0; i < ATA_TIMEOUT && (PREG(d, PX_TFD) & 0x88); i++) ;   // BSY or DRQ
+    if (PREG(d, PX_TFD) & 0x88) return 0;
+    PREG(d, PX_IS) = 0xFFFFFFFFu;
+    PREG(d, PX_CI) = 1;
+    for (int i = 0; i < ATA_TIMEOUT; i++) {
+        if (PREG(d, PX_IS) & (1u << 30)) return 0;     // task file error
+        if (!(PREG(d, PX_CI) & 1)) break;
+    }
+    if (PREG(d, PX_CI) & 1) return 0;
+    return !(PREG(d, PX_TFD) & 0x01);                  // ERR
+}
+
+static int ahci_transfer(disk_t* d, uint32_t lba, uint8_t* buf, int write, int flush) {
+    uint32_t* bounce = (uint32_t*)(d->dma + 3072);
+    if (write) {
+        for (int i = 0; i < 128; i++) bounce[i] = ((uint32_t*)buf)[i];
+        if (!ahci_command(d, 0x35, lba, 1)) return 0;   // WRITE DMA EXT
+        return flush ? ahci_command(d, 0xEA, 0, 0) : 1; // FLUSH CACHE EXT
+    }
+    if (!ahci_command(d, 0x25, lba, 0)) return 0;       // READ DMA EXT
+    for (int i = 0; i < 128; i++) ((uint32_t*)buf)[i] = bounce[i];
+    return 1;
+}
+
+// Stops a port's command engine (needed before changing its memory)
+static int ahci_port_stop(volatile uint32_t* port) {
+    port[PX_CMD / 4] &= ~(1u << 0);                     // ST
+    for (int i = 0; i < ATA_TIMEOUT && (port[PX_CMD / 4] & (1u << 15)); i++) ;   // CR
+    port[PX_CMD / 4] &= ~(1u << 4);                     // FRE
+    for (int i = 0; i < ATA_TIMEOUT && (port[PX_CMD / 4] & (1u << 14)); i++) ;   // FR
+    return !(port[PX_CMD / 4] & ((1u << 15) | (1u << 14)));
+}
+
+// One AHCI controller: every port with an ATA disk on it becomes a disk
+static void ahci_init(uint8_t bus, uint8_t slot, uint8_t func) {
+    uint32_t abar = pci_read_dword(bus, slot, func, 0x24) & 0xFFFFFFF0u;
+    if (!abar || (abar >= 0x40000000u && abar < 0x48000000u)) return;   // the apps' zone
+    // Memory space and bus mastering on (the disk writes into our memory)
+    uint32_t cmd = pci_read_dword(bus, slot, func, 0x04);
+    pci_write_dword(bus, slot, func, 0x04, cmd | 0x06);
+    volatile uint32_t* hba = (volatile uint32_t*)abar;
+    hba[AHCI_GHC / 4] |= (1u << 31);                    // AHCI mode on
+    uint32_t pi = hba[AHCI_PI / 4];
+    for (int p = 0; p < 32 && disk_count < DISK_MAX; p++) {
+        if (!(pi & (1u << p))) continue;
+        volatile uint32_t* port = (volatile uint32_t*)(abar + 0x100 + p * 0x80);
+        uint32_t ssts = port[PX_SSTS / 4];
+        if ((ssts & 0xF) != 3 || ((ssts >> 8) & 0xF) != 1) continue;      // no device, or asleep
+        if (port[PX_SIG / 4] != 0x00000101u) continue;                     // not a hard disk (ATAPI...)
+        if (!ahci_port_stop(port)) continue;
+        uint8_t* mem = (uint8_t*)kmalloc_dma(4096);
+        if (!mem) return;
+        for (int i = 0; i < 4096; i++) mem[i] = 0;
+        port[PX_CLB / 4] = (uint32_t)mem;        port[PX_CLB / 4 + 1] = 0;
+        port[PX_FB / 4]  = (uint32_t)mem + 1024; port[PX_FB / 4 + 1] = 0;
+        port[PX_SERR / 4] = 0xFFFFFFFFu;
+        port[PX_IS / 4] = 0xFFFFFFFFu;
+        port[PX_CMD / 4] |= (1u << 4);                  // FRE
+        port[PX_CMD / 4] |= (1u << 0);                  // ST
+
+        disk_t t;
+        for (int k = 0; k < (int)sizeof(disk_t); k++) ((char*)&t)[k] = 0;
+        t.type = DISK_AHCI; t.port = port; t.dma = mem; t.ahci_index = p; t.lba48 = 1;
+        if (!ahci_command(&t, 0xEC, 0, 0)) continue;   // IDENTIFY
+        uint16_t* id = (uint16_t*)(mem + 3072);
+        if (!id[102] && !id[103]) t.sectors = ((uint32_t)id[101] << 16) | id[100];
+        else                      t.sectors = 0xFFFFFFFFu;
+        if (!t.sectors) t.sectors = ((uint32_t)id[61] << 16) | id[60];
+        for (int k = 0; k < 20; k++) {
+            t.model[2 * k]     = (char)(id[27 + k] >> 8);
+            t.model[2 * k + 1] = (char)(id[27 + k] & 0xFF);
+        }
+        t.model[40] = '\0';
+        for (int k = 39; k >= 0 && (t.model[k] == ' ' || !t.model[k]); k--) t.model[k] = '\0';
+        if (t.sectors) disks[disk_count++] = t;
+    }
+}
+
+// What the PCI scan found, for dmesg
+#define STORAGE_MAX 4
+static char storage_log[STORAGE_MAX][96];
+static int storage_count = 0;
+
+static void storage_note(uint8_t bus, uint8_t slot, uint8_t func, uint16_t ven, uint16_t dev,
+                         const char* what, uint32_t a, uint32_t b) {
+    if (storage_count >= STORAGE_MAX) return;
+    char* m = storage_log[storage_count++];
+    char n[16];
+    int k = 0;
+    const char* t = "Storage: PCI ";
+    while (*t) m[k++] = *t++;
+    itoa(bus, n); for (char* c = n; *c; c++) m[k++] = *c;
+    m[k++] = ':';
+    itoa(slot, n); for (char* c = n; *c; c++) m[k++] = *c;
+    m[k++] = '.';
+    itoa(func, n); for (char* c = n; *c; c++) m[k++] = *c;
+    m[k++] = ' ';
+    itoa_hex(ven, n); for (char* c = n; *c; c++) m[k++] = *c;
+    m[k++] = ':';
+    itoa_hex(dev, n); for (char* c = n; *c; c++) m[k++] = *c;
+    m[k++] = ' ';
+    for (t = what; *t && k < 70; t++) m[k++] = *t;
+    if (a) { m[k++] = ' '; itoa_hex(a, n); for (char* c = n; *c && k < 82; c++) m[k++] = *c; }
+    if (b) { m[k++] = ' '; itoa_hex(b, n); for (char* c = n; *c && k < 94; c++) m[k++] = *c; }
+    m[k] = '\0';
+}
+
+// Every disk controller on the PCI bus (class 01): IDE in legacy mode
+// (the classic ports), IDE in native mode (the ports come from the BARs:
+// "Enhanced" in many BIOSes), AHCI. Without any (an old machine), the
+// classic ports anyway.
+static void ata_probe_all(void) {
+    int legacy_done = 0;
+    for (int bus = 0; bus < 8; bus++) {
+        for (int slot = 0; slot < 32; slot++) {
+            if (pci_read_word((uint8_t)bus, (uint8_t)slot, 0, 0) == 0xFFFF) continue;
+            int funcs = (pci_read_dword((uint8_t)bus, (uint8_t)slot, 0, 0x0C) & 0x00800000u) ? 8 : 1;
+            for (int f = 0; f < funcs; f++) {
+                uint32_t idr = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0);
+                if ((idr & 0xFFFF) == 0xFFFF) continue;
+                uint32_t cls = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x08);
+                uint8_t c = cls >> 24, sub = (cls >> 16) & 0xFF, pif = (cls >> 8) & 0xFF;
+                if (c != 0x01) continue;
+                uint16_t ven = idr & 0xFFFF, dev = idr >> 16;
+                if (sub == 0x06 && pif == 0x01) {                    // SATA, AHCI
+                    storage_note(bus, slot, f, ven, dev, "SATA AHCI at",
+                                 pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x24) & ~0xFu, 0);
+                    ahci_init((uint8_t)bus, (uint8_t)slot, (uint8_t)f);
+                } else if (sub == 0x01 || sub == 0x05 || sub == 0x06) {   // IDE (or SATA as IDE)
+                    // Turn on I/O space access, which native mode needs
+                    uint32_t cmd = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x04);
+                    pci_write_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x04, cmd | 0x01);
+                    for (int ch = 0; ch < 2; ch++) {
+                        int native = (pif >> (ch * 2)) & 1;
+                        uint16_t io, ctrl;
+                        if (native) {
+                            io   = (uint16_t)(pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x10 + ch * 8) & 0xFFFC);
+                            ctrl = (uint16_t)((pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x14 + ch * 8) & 0xFFFC) + 2);
+                            if (!io || ctrl == 2) continue;
+                        } else {
+                            if (legacy_done & (1 << ch)) continue;  // the classic ports, only once
+                            legacy_done |= 1 << ch;
+                            io = ch ? 0x170 : 0x1F0;
+                            ctrl = ch ? 0x376 : 0x3F6;
+                        }
+                        storage_note(bus, slot, f, ven, dev, native ? "IDE native at" : "IDE legacy at", io, ctrl);
+                        ata_probe(io, ctrl, ch, 0);
+                        ata_probe(io, ctrl, ch, 1);
+                    }
+                } else {
+                    storage_note(bus, slot, f, ven, dev, "unknown storage, class 01", (uint32_t)sub << 8 | pif, 0);
+                }
+            }
+        }
+    }
+    if (!legacy_done && !storage_count) {          // no PCI storage at all: try the classic ports
+        ata_probe(0x1F0, 0x3F6, 0, 0);
+        ata_probe(0x1F0, 0x3F6, 0, 1);
+        ata_probe(0x170, 0x376, 1, 0);
+        ata_probe(0x170, 0x376, 1, 1);
+    }
+}
+
+// One partition, if it makes sense (non-empty, inside the disk)
+static void part_add(int disk, int number, const uint8_t* e, uint32_t base) {
+    uint8_t type = e[4];
+    uint32_t start = base + (e[8] | (e[9] << 8) | (e[10] << 16) | ((uint32_t)e[11] << 24));
+    uint32_t count = e[12] | (e[13] << 8) | (e[14] << 16) | ((uint32_t)e[15] << 24);
+    if (!type || !count || part_count >= PART_MAX) return;
+    if (start >= disks[disk].sectors || count > disks[disk].sectors - start) return;
+    part_t* p = &parts[part_count++];
+    p->disk = disk; p->number = number; p->type = type;
+    p->bootable = (e[0] == 0x80);
+    p->start = start; p->sectors = count;
+}
+
+static int part_is_extended(uint8_t t) { return t == 0x05 || t == 0x0F || t == 0x85; }
+
+// The MBR of a disk: four primary entries, and the logical partitions in
+// the chain of an extended one. Read-only. A disk without the 0x55AA
+// signature (an ext2 image like disk.img) has no partitions.
+static void part_scan(int disk) {
+    static uint8_t mbr[512], ebr[512];
+    if (!disk_read(disk, 0, mbr) || mbr[510] != 0x55 || mbr[511] != 0xAA) return;
+    int logical = 5;
+    for (int i = 0; i < 4; i++) {
+        const uint8_t* e = mbr + 446 + i * 16;
+        part_add(disk, i + 1, e, 0);
+        if (!part_is_extended(e[4])) continue;
+        uint32_t ext_start = e[8] | (e[9] << 8) | (e[10] << 16) | ((uint32_t)e[11] << 24);
+        uint32_t next = ext_start;
+        for (int guard = 0; guard < 32 && next; guard++) {   // a broken chain cannot loop forever
+            if (!disk_read(disk, next, ebr) || ebr[510] != 0x55 || ebr[511] != 0xAA) break;
+            part_add(disk, logical++, ebr + 446, next);
+            const uint8_t* link = ebr + 446 + 16;
+            uint32_t rel = link[8] | (link[9] << 8) | (link[10] << 16) | ((uint32_t)link[11] << 24);
+            next = (part_is_extended(link[4]) && rel) ? ext_start + rel : 0;
+        }
+    }
+}
+
+// Is there an ext2 at this place? (the magic 0xEF53 at byte 56 of the
+// superblock, which starts at byte 1024)
+static int has_ext2(int disk, uint32_t start) {
+    static uint8_t sec[512];
+    if (!disk_read(disk, start + 2, sec)) return 0;
+    return (sec[56] | (sec[57] << 8)) == 0xEF53;
+}
+
+// Finds the root volume: the disk in memory if there is one; otherwise the
+// first ATA disk with ext2 at sector 0 (an image like disk.img written
+// whole), or the first Linux partition (0x83) with ext2. Only the root disk
+// becomes writable.
+static void root_choose(void) {
+    for (int i = 0; i < disk_count && root_disk < 0; i++) {
+        if (disks[i].type == DISK_RAM && has_ext2(i, 0)) {
+            root_disk = i; root_start = 0; root_sectors = disks[i].sectors;
+        }
+    }
+    for (int i = 0; i < disk_count && root_disk < 0; i++) {
+        if (disks[i].type == DISK_ATA && has_ext2(i, 0)) {
+            root_disk = i; root_start = 0; root_sectors = disks[i].sectors;
+        }
+    }
+    for (int k = 0; k < part_count && root_disk < 0; k++) {
+        if (parts[k].type == 0x83 && has_ext2(parts[k].disk, parts[k].start)) {
+            root_disk = parts[k].disk; root_part = k;
+            root_start = parts[k].start; root_sectors = parts[k].sectors;
+        }
+    }
+    if (root_disk >= 0) disks[root_disk].writable = 1;
+}
+
+// The Unix time (seconds since 1-1-1970) from the motherboard clock, which
+// keeps a two-digit year: read as 2000 + year. ext2 stamps files with it.
+uint32_t unix_time_now(void) {
+    read_rtc();
+    static const int giorni_mese[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int anno = 2000 + rtc_year;
+    uint32_t giorni = 0;
+    for (int a = 1970; a < anno; a++)
+        giorni += ((a % 4 == 0 && a % 100 != 0) || a % 400 == 0) ? 366 : 365;
+    for (int m = 1; m < rtc_month && m <= 12; m++) {
+        giorni += giorni_mese[m - 1];
+        if (m == 2 && ((anno % 4 == 0 && anno % 100 != 0) || anno % 400 == 0)) giorni++;
+    }
+    giorni += rtc_day - 1;
+    return giorni * 86400u + (rtc_hour & 0x7F) * 3600u + rtc_minute * 60u + rtc_second;
+}
 
 // ==========================================
 // LOADABLE KERNEL MODULES (LKM) LOADER
@@ -6238,12 +1883,11 @@ int load_driver(const char* path) {
 
     // 5. Inneschiamo il Driver passandogli la "driver_api" e la sua Base (driver_mem)
     int result = driver_entry(&driver_api, driver_mem);
-    
-    // Se il driver restituisce 0 (Fallimento) o se non deve restare in memoria residente
-    // per adesso liberiamo la memoria. In futuro i driver audio resteranno attivi!
-    
-    
-    return result; 
+
+    // 1: the driver stays (it registered itself). Anything else: it is not
+    // this computer's hardware, or it only ran once; its memory goes back.
+    if (result != 1) kfree(driver_mem);
+    return result;
 }
 
 
@@ -6263,50 +1907,95 @@ uint32_t system_ram_mb = 0;
 uint32_t pfa_start_addr = 0x02000000; // La RAM delle app inizia sempre dopo i primi 32 MB
 uint32_t pfa_max_frames = 0;
 uint32_t pfa_total_memory = 0;
+uint32_t pfa_riservati = 0;           // pagine che non sono RAM libera (buchi, moduli)
 
-// Supportiamo fino a 1 GigaByte di RAM fisica (262144 frame / 32 = 8192 interi)
-uint32_t pfa_bitmap[8192]; 
+// Every frame from pfa_start_addr up to the top of the RAM (at most 4 GB:
+// without PAE a 32-bit processor sees no further), one bit each. Since
+// 29-11-2026 the RAM above 1 GB is used too: the kernel reaches it through
+// kmap. Two kinds of frames:
+//   - low, below PFA_LOW_END: the kernel sees them as they are. Its heap
+//     grows there (pfa_alloc_low_run), and so do GRUB's modules;
+//   - high, above: for the apps (pfa_alloc_frame takes these first, so
+//     the low ones stay for the kernel).
+#define PFA_LOW_END 0x40000000u
+#define PFA_LIMITE  PFA_LOW_END              // (the old name, for the modules)
+uint32_t pfa_bitmap[32768];                  // (4 GB - 32 MB) / 4 KB bits
+static uint32_t pfa_low_frames = 0;          // frames below PFA_LOW_END
+static uint32_t pfa_hint_high = 0, pfa_hint_low = 0;   // where the last search ended
 
+static void pfa_segna(uint32_t a, uint32_t b, int occupato);   // con la memoria di GRUB, piu' sotto
+static int  boot_ram_usabile(void);
+
+// total_ram_mb: la RAM installata, come la misura detect_system_ram. Le
+// pagine libere sono quelle che la mappa della memoria di GRUB dice RAM
+// (boot_ram_usabile), tolte quelle dei moduli; senza mappa, tutta la RAM
+// fino a total_ram_mb, come prima.
 void init_pfa(uint32_t total_ram_mb) {
     system_ram_mb = total_ram_mb;
-    
-    // Cap di sicurezza a 1024 MB (1 GigaByte) per non far esplodere l'array
-    if (system_ram_mb > 1024) system_ram_mb = 1024;
-    
-    // Il Kernel, la VRAM e l'Heap usano i primi 32 MB. Il resto è per le App.
-    if (system_ram_mb <= 32) {
-        pfa_max_frames = 0; pfa_total_memory = 0;
-    } else {
-        pfa_total_memory = (system_ram_mb - 32) * 1024 * 1024;
-        pfa_max_frames = pfa_total_memory / 4096;
-    }
 
-    // Inizializziamo l'array mappando solo la RAM esistente
-    for (uint32_t i = 0; i < 8192; i++) {
-        if (i < (pfa_max_frames / 32)) {
-            pfa_bitmap[i] = 0; // Frame fisicamente esistente e libero
-        } else {
-            pfa_bitmap[i] = 0xFFFFFFFF; // RAM inesistente, bloccata in eterno
-        }
-    }
+    uint32_t fine = total_ram_mb >= 4095 ? 0xFFFFF000u : total_ram_mb << 20;
+    if (fine <= pfa_start_addr) { pfa_max_frames = 0; pfa_total_memory = 0; return; }
+    pfa_total_memory = fine - pfa_start_addr;
+    pfa_max_frames = pfa_total_memory / 4096;
+    pfa_low_frames = (PFA_LOW_END - pfa_start_addr) / 4096;
+    if (pfa_low_frames > pfa_max_frames) pfa_low_frames = pfa_max_frames;
+    pfa_hint_high = pfa_low_frames / 32;
+    pfa_hint_low = 0;
+
+    // Tutto occupato, poi si liberano le zone di RAM vera
+    for (uint32_t i = 0; i < 32768; i++) pfa_bitmap[i] = 0xFFFFFFFF;
+    if (!boot_ram_usabile()) pfa_segna(pfa_start_addr, fine, 0);
+    pfa_riservati = 0;
+    for (uint32_t f = 0; f < pfa_max_frames; f++)
+        if (pfa_bitmap[f / 32] & (1u << (f % 32))) pfa_riservati++;
 }
 
-uint32_t pfa_alloc_frame() {
-    if (pfa_max_frames == 0) return 0;
-    
-    for (uint32_t i = 0; i < (pfa_max_frames / 32) + 1; i++) {
-        if (pfa_bitmap[i] != 0xFFFFFFFF) { 
-            for (int bit = 0; bit < 32; bit++) {
-                if (!(pfa_bitmap[i] & (1 << bit))) {
-                    pfa_bitmap[i] |= (1 << bit); // Lo marchiamo occupato
-                    uint32_t frame_index = (i * 32) + bit;
-                    if (frame_index >= pfa_max_frames) return 0; // Sicurezza fine RAM
-                    return pfa_start_addr + (frame_index * 4096);
-                }
-            }
+// A free frame among frames [from, to), starting the search at word *hint
+// and going round once. 0 if none.
+static uint32_t pfa_take(uint32_t from, uint32_t to, uint32_t* hint) {
+    uint32_t w0 = from / 32, w1 = (to + 31) / 32;
+    if (w1 <= w0) return 0;
+    uint32_t n = w1 - w0;
+    uint32_t start = (*hint >= w0 && *hint < w1) ? *hint : w0;
+    for (uint32_t k = 0; k < n; k++) {
+        uint32_t i = w0 + (start - w0 + k) % n;
+        if (pfa_bitmap[i] == 0xFFFFFFFF) continue;
+        for (int bit = 0; bit < 32; bit++) {
+            uint32_t f = i * 32 + bit;
+            if (f < from || f >= to || (pfa_bitmap[i] & (1u << bit))) continue;
+            pfa_bitmap[i] |= 1u << bit;
+            *hint = i;
+            return pfa_start_addr + f * 4096;
         }
     }
-    return 0; 
+    return 0;
+}
+
+// A frame for an app: high RAM first, then low. Reach it with kmap.
+uint32_t pfa_alloc_frame() {
+    if (pfa_max_frames == 0) return 0;
+    uint32_t f = pfa_take(pfa_low_frames, pfa_max_frames, &pfa_hint_high);
+    return f ? f : pfa_take(0, pfa_low_frames, &pfa_hint_low);
+}
+
+// A frame the kernel sees as it is (below PFA_LOW_END)
+static uint32_t pfa_alloc_low(void) {
+    return pfa_take(0, pfa_low_frames, &pfa_hint_low);
+}
+
+// n contiguous low frames (for the kernel's heap): the address of the
+// first, 0 if there is no such run
+static uint32_t pfa_alloc_low_run(uint32_t n) {
+    uint32_t run = 0;
+    for (uint32_t f = pfa_low_frames; f > 0; f--) {          // from the top down
+        uint32_t g = f - 1;
+        if (pfa_bitmap[g / 32] & (1u << (g % 32))) { run = 0; continue; }
+        if (++run == n) {
+            for (uint32_t k = g; k < g + n; k++) pfa_bitmap[k / 32] |= 1u << (k % 32);
+            return pfa_start_addr + g * 4096;
+        }
+    }
+    return 0;
 }
 
 void pfa_free_frame(uint32_t physical_address) {
@@ -6314,9 +2003,8 @@ void pfa_free_frame(uint32_t physical_address) {
     uint32_t frame_index = (physical_address - pfa_start_addr) / 4096;
     uint32_t array_index = frame_index / 32;
     uint32_t bit_index = frame_index % 32;
-    pfa_bitmap[array_index] &= ~(1 << bit_index); // Lo liberiamo
+    pfa_bitmap[array_index] &= ~(1u << bit_index); // Lo liberiamo
 }
-
 
 
 // L'intestazione segreta di ogni blocco (Con Padding)
@@ -6340,11 +2028,43 @@ void init_heap() {
 }
 
 
+// The heap grows (29-11-2026): when no block is big enough, a run of low
+// frames (the kernel sees them as they are) joins the list as one more free
+// block, 4 MB at a time (or just what is asked, if no 4 MB run is left).
+// Blocks of different runs are not next to each other: kfree only merges
+// blocks that really touch.
+#define HEAP_CHUNK (4u * 1024 * 1024)
+static uint32_t heap_bytes = HEAP_SIZE;          // how big the heap is now
+static int heap_grow(size_t size) {
+    uint32_t need = (uint32_t)size + sizeof(mem_block_t);
+    uint32_t n = (need + 4095) / 4096;
+    uint32_t a = 0;
+    if (n < HEAP_CHUNK / 4096) a = pfa_alloc_low_run(HEAP_CHUNK / 4096), n = a ? HEAP_CHUNK / 4096 : n;
+    if (!a) a = pfa_alloc_low_run(n);
+    if (!a) return 0;
+    mem_block_t* b = (mem_block_t*)a;
+    b->size = n * 4096 - sizeof(mem_block_t);
+    b->is_free = 1;
+    b->next = NULL;
+    mem_block_t* c = heap_head;
+    while (c->next) c = c->next;
+    c->next = b;
+    heap_bytes += n * 4096;
+    return 1;
+}
+
+static void* kmalloc_try(size_t size);
+
 // Alloca la memoria dinamica
 void* kmalloc(size_t size) {
     // Arrotondiamo la dimensione richiesta al multiplo di 4KB più vicino
     if (size % 4096 != 0) size = size + (4096 - (size % 4096));
+    void* p = kmalloc_try(size);
+    if (!p && heap_grow(size)) p = kmalloc_try(size);
+    return p;
+}
 
+static void* kmalloc_try(size_t size) {
     mem_block_t* current = heap_head;
     while (current != NULL) {
         if (current->is_free && current->size >= size) {
@@ -6373,9 +2093,11 @@ void kfree(void* ptr) {
     block->is_free = 1;
     
     // De-frammentazione: Se due blocchi vicini sono liberi, li fondiamo in uno solo
+    // (only when they touch: the heap's runs are apart, see heap_grow)
     mem_block_t* current = heap_head;
     while (current != NULL) {
-        if (current->is_free && current->next != NULL && current->next->is_free) {
+        if (current->is_free && current->next != NULL && current->next->is_free &&
+            (uint8_t*)current + sizeof(mem_block_t) + current->size == (uint8_t*)current->next) {
             current->size += sizeof(mem_block_t) + current->next->size;
             current->next = current->next->next;
         } else {
@@ -6386,7 +2108,7 @@ void kfree(void* ptr) {
 
 
 // Il chip DMA antico non vede oltre 16MB: restiamo sotto quella soglia,
-// ma SOPRA la fine del kernel (backbuffer + finestre lo portano oltre i 4MB).
+// ma SOPRA la fine del kernel (il backbuffer lo porta oltre i 4MB).
 #define DMA_HEAP_MIN   0x00800000   // 8 MB: pavimento di sicurezza
 #define DMA_HEAP_SIZE  (2 * 1024 * 1024)
 
@@ -6461,50 +2183,1468 @@ void kfree_dma(void* ptr) {
 
 
 // ============================================================================
+// THE APPS' MEMORY SPACE
+// Every app sees its own memory at the same address, USER_BASE: at every
+// switch the USER_PDES entries of the page directory are rewritten with the
+// tables of the process coming in. Each processor has its own directory
+// (cur_pd, see PROCESSORS): the kernel's part the same, the apps' zone of
+// the app it runs.
+// ============================================================================
+
+// The apps' space, sized at boot (29-11-2026): from USER_BASE up to the
+// lowest address a device uses above it (the screen, every PCI card's
+// memory: the kernel must keep seeing those as they are, and the apps' zone
+// hides what it covers), rounded down to 4 MB, at most 0xC0000000, at least
+// the old 128 MB. Inside, from the top: the surfaces (a quarter, at least
+// 64 MB), the stack, the device window, and the heap below them all.
+static void user_layout_init(void) {
+    uint32_t e = 0xC0000000u;
+    uint32_t screen = (uint32_t)fb;
+    if (screen >= USER_BASE && screen < e) e = screen;
+    for (int bus = 0; bus < 256; bus++)
+        for (int slot = 0; slot < 32; slot++) {
+            uint32_t id0 = pci_read_dword((uint8_t)bus, (uint8_t)slot, 0, 0);
+            if ((id0 & 0xFFFF) == 0xFFFF) continue;
+            int funcs = (pci_read_dword((uint8_t)bus, (uint8_t)slot, 0, 0x0C) & 0x00800000u) ? 8 : 1;
+            for (int f = 0; f < funcs; f++) {
+                uint32_t id = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0);
+                if ((id & 0xFFFF) == 0xFFFF) continue;
+                int type = (pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, 0x0C) >> 16) & 0x7F;
+                int bars = type == 0 ? 6 : (type == 1 ? 2 : 0);
+                for (int i = 0; i < bars; i++) {
+                    uint32_t bar = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, (uint8_t)(0x10 + 4 * i));
+                    if (bar & 1) continue;                         // I/O ports
+                    uint32_t base = bar & ~0xFu;
+                    if (((bar >> 1) & 3) == 2) {                   // 64 bits: above 4 GB we never go
+                        uint32_t hi = pci_read_dword((uint8_t)bus, (uint8_t)slot, (uint8_t)f, (uint8_t)(0x14 + 4 * i));
+                        i++;
+                        if (hi) continue;
+                    }
+                    if (base >= USER_BASE && base < e) e = base;
+                }
+            }
+        }
+    e &= ~0x3FFFFFu;
+    if (e < USER_BASE + 32 * 0x400000u) e = USER_BASE + 32 * 0x400000u;
+    user_pdes = (int)((e - USER_BASE) >> 22);
+    uint32_t zone = e - USER_BASE;
+    uint32_t surf = zone / 4;
+    if (surf < 0x04000000u) surf = 0x04000000u;
+    user_surf_base = e - surf;
+    if (zone <= 0x08000000u) {                     // the old 128 MB: the old addresses
+        user_stack_low = user_surf_base - 0x00100000u;
+        user_dev_base = user_surf_base - 0x01000000u;
+    } else {
+        user_stack_low = user_surf_base - 0x00800000u;   // 8 MB of stack
+        user_dev_base = user_stack_low - 0x04000000u;    // 64 MB for the screen (4K: 33 MB)
+    }
+    char m[160], n[16];
+    int k = 0;
+    const char* a = "Memory: apps get ";
+    for (int i = 0; a[i]; i++) m[k++] = a[i];
+    itoa(zone >> 20, n); for (char* c = n; *c; c++) m[k++] = *c;
+    a = " MB each (heap ";
+    for (int i = 0; a[i]; i++) m[k++] = a[i];
+    itoa((user_dev_base - USER_BASE) >> 20, n); for (char* c = n; *c; c++) m[k++] = *c;
+    a = " MB, windows ";
+    for (int i = 0; a[i]; i++) m[k++] = a[i];
+    itoa(surf >> 20, n); for (char* c = n; *c; c++) m[k++] = *c;
+    a = " MB); RAM ";
+    for (int i = 0; a[i]; i++) m[k++] = a[i];
+    itoa((pfa_max_frames - pfa_riservati) / 256, n); for (char* c = n; *c; c++) m[k++] = *c;
+    a = " MB free";
+    for (int i = 0; a[i]; i++) m[k++] = a[i];
+    m[k] = '\0';
+    print_term(m);
+}
+
+// Monta lo spazio del processo pid. With no app (pid 0, the kernel's main
+// loop, or an idle loop) the zone shows the physical memory as it is, as at
+// boot, kernel only: the firmware's tables (ACPI, read at boot) may sit up
+// there, at the top of a big RAM.
+static void user_space_mount(int pid) {
+    if (pid >= proc_n) pid = 0;           // an idle loop: no apps' zone
+    for (int i = 0; i < USER_PDES; i++) {
+        uint32_t* pt = (pid > 0) ? PROC(pid).page_tables[i] : 0;
+        cur_pd[USER_PDE0 + i] = pt ? ((uint32_t)pt | 0x07)
+                                   : (pid > 0 ? 0 : (((uint32_t)(USER_PDE0 + i) << 22) | 0x83));
+    }
+    user_space_pid = pid;
+    asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax"); // Flush TLB
+}
+
+// Tabella delle pagine numero idx del processo; con create = 1 la crea vuota
+// se manca, e se lo spazio e' montato la aggancia subito alla directory.
+// kmalloc lavora a blocchi di 4 KB allineati: va bene come tabella.
+static uint32_t* user_space_table(int pid, int idx, int create) {
+    uint32_t* pt = PROC(pid).page_tables[idx];
+    // Made meanwhile by another processor (the process was mounted there):
+    // this processor's directory may not have it yet
+    if (pt && user_space_pid == pid && cur_pd[USER_PDE0 + idx] != ((uint32_t)pt | 0x07)) {
+        cur_pd[USER_PDE0 + idx] = (uint32_t)pt | 0x07;
+        asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+    }
+    if (pt || !create) return pt;
+    pt = (uint32_t*)kmalloc(4096);
+    if (!pt) return 0;
+    for (int k = 0; k < 1024; k++) pt[k] = 0;
+    PROC(pid).page_tables[idx] = pt;
+    if (user_space_pid == pid) {
+        cur_pd[USER_PDE0 + idx] = (uint32_t)pt | 0x07;
+        asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+    }
+    return pt;
+}
+
+static void tlb_shootdown(void);
+static void cpu_kick_process(int pid);
+
+// Restituisce tutte le pagine fisiche e le tabelle del processo
+static void user_space_free(int pid) {
+    if (user_space_pid == pid) user_space_mount(0);
+    // Another processor may still have its tables in its directory (it ran
+    // it last): those go before the pages are given back
+    for (int c = 0; c < cpus_up; c++) {
+        if (c == this_cpu || cpus_k[c].space_pid != pid) continue;
+        for (int i = 0; i < USER_PDES; i++) cpus_k[c].pd[USER_PDE0 + i] = 0;
+        cpus_k[c].space_pid = 0;
+    }
+    tlb_shootdown();
+    for (int i = 0; i < USER_PDES; i++) {
+        uint32_t* pt = PROC(pid).page_tables[i];
+        if (!pt) continue;
+        for (int k = 0; k < 1024; k++) {
+            // Le pagine di un dispositivo (PTE_DEVICE, es. il framebuffer)
+            // non sono della RAM dell'app: non si restituiscono
+            if ((pt[k] & 0x01) && !(pt[k] & PTE_DEVICE)) pfa_free_frame(pt[k] & 0xFFFFF000);
+        }
+        kfree(pt);
+        PROC(pid).page_tables[i] = 0;
+    }
+}
+
+// Carica un eseguibile .edxi nello spazio del processo pid, che non deve
+// ancora essere attivo. Il file si legge a pezzi da 64 KB: niente buffer
+// grande quanto l'eseguibile, e niente limite fisso di dimensione oltre ai
+// 64 MB dello spazio. Restituisce 1 se e' andato tutto bene e in *flags i
+// byte 4 (grafica) e 5 (ring 3) dell'intestazione; in caso di errore libera
+// cio' che aveva preso e scrive in *err il motivo.
+#define EDXI_CHUNK 65536
+static int edxi_load(int pid, const char* path, int* is_gui, int* is_virtual, const char** err) {
+    for (int i = 0; i < USER_PDES; i++) PROC(pid).page_tables[i] = 0;
+
+    uint32_t size = 0;
+    if (!ext2_read_file(path, NULL, 0, &size) || size < 16) {
+        *err = "Error: could not read the file.";
+        return 0;
+    }
+    if (size > (USER_DEV_BASE - USER_BASE) / 2) {   // meta' zona almeno per l'heap
+        *err = "ERROR: executable too large.";
+        return 0;
+    }
+
+    uint8_t* chunk = (uint8_t*)kmalloc(EDXI_CHUNK);
+    if (!chunk) { *err = "ERROR: out of kernel memory."; return 0; }
+
+    for (uint32_t done = 0; done < size; done += EDXI_CHUNK) {
+        uint32_t got = 0;
+        if (!ext2_read_range(path, done, chunk, EDXI_CHUNK, &got) || got == 0) {
+            *err = "Error: could not read the file.";
+            goto fail;
+        }
+        // Le pagine coperte da questo pezzo, ognuna in un frame fisico nuovo
+        for (uint32_t off = 0; off < got; off += 4096) {
+            uint32_t f = (done + off) / 4096;
+            uint32_t* pt = user_space_table(pid, f / 1024, 1);
+            uint32_t phys = pt ? pfa_alloc_frame() : 0;
+            if (!phys) { *err = "OOM ERROR: out of physical RAM!"; goto fail; }
+            pt[f % 1024] = phys | 0x07;
+            uint8_t* dest = (uint8_t*)kmap(phys, KMAP_COPY_TO);
+            for (uint32_t b = 0; b < 4096; b++)
+                dest[b] = (off + b < got) ? chunk[off + b] : 0;   // coda azzerata
+        }
+    }
+    kfree(chunk);
+    chunk = 0;
+
+    uint8_t* hdr = (uint8_t*)kmap(PROC(pid).page_tables[0][0] & 0xFFFFF000, KMAP_COPY_FROM);
+    if (hdr[0] != 'E' || hdr[1] != 'D' || hdr[2] != 'X' || hdr[3] != 'I') {
+        *err = "ERROR: corrupted .edxi file.";
+        goto fail;
+    }
+    *is_gui = (hdr[4] == 1);
+    *is_virtual = (hdr[5] == 1);
+    if (!*is_virtual) {
+        *err = "SECURITY: obsolete app (ring 0). Not run!";
+        goto fail;
+    }
+    return 1;
+
+fail:
+    if (chunk) kfree(chunk);
+    user_space_free(pid);
+    return 0;
+}
+
+// ============================================================================
+// SCHERMO, EVENTI E MESSAGGI: i servizi per la console e il desktop
+// Un'app puo' prendere lo schermo (syscall 28): il framebuffer compare nella
+// sua memoria e mouse e tastiera arrivano a lei come eventi grezzi (syscall
+// 29). Il kernel non disegna: dopo l'avvio lo schermo e' sempre della console
+// o del desktop. Quando chi l'ha preso si chiude, lo schermo torna a chi
+// l'aveva prima (vedi display_release). Fra processi viaggiano messaggi di grandezza fissa
+// (syscall 30, 31), che il kernel copia passando da una sua casella: cosi'
+// mittente e destinatario non devono mai vedere l'uno la memoria dell'altro.
+// ============================================================================
+
+// Chi ha lo schermo: display_owner_pid, dichiarato insieme ai processi
+
+// Risposta della syscall 28 (stessa forma di display_info_t in antem_libc)
+typedef struct {
+    uint32_t* fb;      // indirizzo del framebuffer nello spazio dell'app
+    int width, height;
+    int pitch;         // byte per riga
+    int bpp;           // bit per pixel
+} display_info_t;
+
+// Un evento grezzo (stessa forma di input_event_t in antem_libc)
+#define INPUT_MOUSE 1
+#define INPUT_KEY   2
+typedef struct {
+    int type;          // INPUT_MOUSE o INPUT_KEY
+    int dx, dy;        // mouse: spostamento, dy verso l'alto come dal mouse
+    int buttons;       // mouse: bit 0 sinistro, 1 destro, 2 centrale
+    int scancode;      // tastiera: scancode di set 1, cosi' come arriva
+    uint32_t tick;     // quando e' arrivato (100 battiti al secondo)
+    int ch;            // keyboard: the character in the layout in use (Latin-9), 0 for none
+} input_event_t;
+
+// Coda degli eventi: la riempie il ciclo principale, la svuota la syscall 29.
+// Un solo produttore e un solo consumatore: chi scrive avanza la testa solo
+// dopo aver scritto l'evento, e non servono altre protezioni.
+#define INPUT_QUEUE 256
+static input_event_t input_queue[INPUT_QUEUE];
+static volatile uint32_t input_head = 0, input_tail = 0;
+
+// Un messaggio (stessa forma di msg_t in antem_libc)
+
+static void surface_map_all(int pid);   // piu' sotto, con le superfici
+
+// L'app pid prende lo schermo; desktop dice se e' un desktop (0: la
+// console). Restituisce 0 se ci riesce, -1 se e' gia' di un desktop, -2 se
+// manca memoria per le tabelle. Alla console si puo' prendere: tornera' a lei.
+static int display_take(int pid, display_info_t* info, int desktop) {
+    int prev = 0;
+    if (display_owner_pid != 0 && display_owner_pid != pid) {
+        if (display_is_desktop) return -1;
+        prev = display_owner_pid;
+    }
+
+    // Le righe dello schermo possono essere piu' lunghe di fb_width (fb_pitch)
+    uint32_t fb_bytes = (uint32_t)(fb_pitch ? fb_pitch : fb_width) * fb_height * 4;
+    uint32_t pages = (fb_bytes + 4095) / 4096;
+    if (pages * 4096 > USER_STACK_LOW - USER_DEV_BASE) return -2;
+
+    for (uint32_t i = 0; i < pages; i++) {
+        uint32_t va = USER_DEV_BASE + i * 4096;
+        uint32_t* pt = user_space_table(pid, (va - USER_BASE) >> 22, 1);
+        if (!pt) return -2;
+        pt[(va >> 12) & 1023] = ((uint32_t)fb + i * 4096) | 0x07 | PTE_DEVICE | fb_page_flags;
+    }
+    asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+
+    if (prev) PROC(pid).display_prev = prev;
+    display_owner_pid = pid;
+    display_is_desktop = desktop;
+    surface_map_all(pid);
+    input_head = input_tail = 0;      // gli eventi vecchi non sono per lei
+    info->fb = (uint32_t*)USER_DEV_BASE;
+    info->width = fb_width;
+    info->height = fb_height;
+    info->pitch = (fb_pitch ? fb_pitch : fb_width) * 4;
+    info->bpp = 32;
+    return 0;
+}
+
+// Chi aveva lo schermo e' uscito. Torna a chi l'aveva prima (la console,
+// sotto il desktop); se non c'e' nessuno, cioe' e' uscita la console stessa,
+// il ciclo principale ne lancia un'altra, come init con il login di Linux.
+#define DISPLAY_BACK 112
+#define SCREEN_CHANGED 114   // kernel -> chi ha lo schermo: ha cambiato misura, va ripreso
+static volatile int console_da_rilanciare = 0;
+static int msg_send(int from, int to, const msg_t* m);   // piu' sotto
+static void display_release(void) {
+    // Se l'aveva la console, torna a lei: lo ridisegna tutto lei, avvisata
+    int prev = PROC(display_owner_pid).display_prev;
+    PROC(display_owner_pid).display_prev = 0;
+    if (prev > 0 && PROC(prev).active) {
+        display_owner_pid = prev;
+        display_is_desktop = 0;
+        input_head = input_tail = 0;      // gli eventi vecchi non sono per lei
+        msg_t m;
+        m.type = DISPLAY_BACK;
+        msg_send(0, prev, &m);
+        return;
+    }
+    display_owner_pid = 0;
+    display_is_desktop = 0;
+    console_da_rilanciare = 1;
+}
+
+// Lo schermo ha cambiato misura (syscall 64): chi ce l'ha lo riprende con
+// display_take, che gli rimappa il framebuffer e gli dice la misura nuova.
+// La console nascosta sotto il desktop lo fara' quando lo schermo torna a
+// lei (DISPLAY_BACK).
+static void video_cambiata(void) {
+    if (display_owner_pid > 0) {
+        msg_t m;
+        m.type = SCREEN_CHANGED;
+        m.data[0] = (uint32_t)fb_width;
+        m.data[1] = (uint32_t)fb_height;
+        msg_send(0, display_owner_pid, &m);
+    }
+}
+
+// Il ciclo principale consegna un evento all'app che ha lo schermo
+static void input_push(int type, int dx, int dy, int buttons, int scancode, int ch) {
+    uint32_t next = (input_head + 1) % INPUT_QUEUE;
+    if (next == input_tail) return;              // coda piena: l'evento si perde
+    input_event_t* e = &input_queue[input_head];
+    e->type = type; e->dx = dx; e->dy = dy;
+    e->buttons = buttons; e->scancode = scancode; e->ch = ch;
+    e->tick = system_ticks;
+    input_head = next;
+    // Se dormiva aspettando un evento, si sveglia
+    if (display_owner_pid > 0 && PROC(display_owner_pid).waiting_for_input == 2)
+        PROC(display_owner_pid).waiting_for_input = 0;
+}
+
+// Fa dormire il processo in una syscall finche' pronto() non dice di si',
+// al piu' per timeout battiti (0 = non aspettare, ATTESA_SEMPRE = senza
+// limite). Come la syscall 26: la scadenza la controlla lo scheduler, e
+// all'uscita gli interrupt si spengono di nuovo, come nel resto della syscall.
+#define ATTESA_SEMPRE 0xFFFFFFFFu
+static int watch_ready(int pid);   // con i tubi, piu' sotto
+static void wait_until(int (*pronto)(int), uint32_t timeout) {
+    if (timeout == 0 || pronto(current_pid)) return;
+    uint32_t wake = 0;
+    if (timeout != ATTESA_SEMPRE) {
+        wake = system_ticks + timeout;
+        if (wake == 0) wake = 1;
+    }
+    while (!pronto(current_pid) && !watch_ready(current_pid)) {
+        // A wait a signal may cut short: one is there, the syscall returns
+        // (with nothing) and the handler runs on the way out
+        if (PROC(current_pid).wait_intr &&
+            (signals_ready(current_pid) || PROC(current_pid).stop_pending)) break;
+        PROC(current_pid).wake_tick = wake;
+        PROC(current_pid).waiting_for_input = 2;
+        asm volatile("sti");
+        // The CPU goes to someone else at once (int 0x81), not when the
+        // timer comes: spinning here wasted up to 10 ms at every wait
+        while (PROC(current_pid).waiting_for_input == 2) {
+            asm volatile("int $0x81");
+        }
+        asm volatile("cli");
+        // Svegliata dalla scadenza (lo scheduler azzera wake_tick) o da un
+        // evento che non era per lei: nel primo caso si smette di aspettare
+        if (wake != 0 && PROC(current_pid).wake_tick == 0) break;
+        // Il tubo tenuto d'occhio con fd_poll si e' mosso: chi aspettava un
+        // messaggio torna lo stesso, a leggere il tubo
+        if (watch_ready(current_pid)) break;
+    }
+    PROC(current_pid).wake_tick = 0;
+}
+
+static int mailbox_pronta(int pid) { return PROC(pid).mb_head != PROC(pid).mb_tail; }
+// Chi ha lo schermo si sveglia anche per un messaggio: e' cosi' che le app
+// gli dicono di aver ridisegnato la loro finestra
+static int input_pronto(int pid) { return input_head != input_tail || mailbox_pronta(pid); }
+
+// Manda un messaggio: 0 se consegnato, -1 destinatario inesistente, -2 la
+// sua casella e' piena (non si aspetta: chi manda decide se riprovare)
+static int msg_send(int from, int to, const msg_t* m) {
+    if (to <= 0 || to >= proc_n || !PROC(to).active) return -1;
+    uint32_t next = (PROC(to).mb_head + 1) % MAILBOX_SIZE;
+    if (next == PROC(to).mb_tail) return -2;
+    PROC(to).mailbox[PROC(to).mb_head] = *m;
+    PROC(to).mailbox[PROC(to).mb_head].from = from;
+    PROC(to).mb_head = next;
+    if (PROC(to).waiting_for_input == 2) PROC(to).waiting_for_input = 0;
+    return 0;
+}
+
+// ============================================================================
+// SUPERFICI CONDIVISE: i pixel delle finestre
+// Ogni app disegna la propria finestra da sola, in una superficie: pagine di
+// memoria che compaiono sia nella sua memoria sia in quella del desktop, allo
+// stesso indirizzo. Il desktop le compone sullo schermo. La prima pagina e'
+// un'intestazione (titolo, misura...) che scrive l'app e legge il desktop;
+// i pixel partono dalla pagina dopo.
+// Since 29-11-2026 (step 2 of removing the fixed limits) a surface is as big
+// as its window, not as the screen, and there is no fixed number of them:
+//   - the surfaces are a table that grows (SURF(id), surf_alloc_id);
+//   - each one has a place of its own size in the surfaces' zone
+//     (USER_SURF_BASE .. USER_SURF_END), found in a bitmap of its pages
+//     (surf_va_alloc, first run free): the same address in the app and in
+//     the desktop;
+//   - its size is chosen by the app (syscall 37 with the bytes it needs);
+//     a window that grows or shrinks a lot asks again (syscall 82,
+//     surface_resize): new pages at a new place, the header copied, the old
+//     place blank for the desktop, which gets SURF_MOVED and asks where it
+//     is now (syscall 83). The rows' length (stride) is the app's, written
+//     in the header.
+// The zone is shared by every surface, so it holds as many windows as fit
+// in it (it grows with the apps' memory, the next step).
+// Le pagine portano PTE_DEVICE nei due spazi: uscendo, nessuno dei due le
+// restituisce. Le libera surface_destroy, quando l'app chiude la superficie
+// o si chiude lei; e il desktop le perde nello stesso momento.
+// ============================================================================
+#define USER_SURF_END  (USER_BASE + USER_SIZE)
+#define SURF_ZONE_PAGES ((USER_SURF_END - USER_SURF_BASE) / 4096)
+#define SURF_ZONE_PAGES_MAX (USER_PDES_MAX * 1024)
+#define SURF_DEFAULT_BYTES (4096 + 1024 * 768 * 4)   // an app that does not say (old ones)
+#define SURF_MOVED 118                               // kernel -> desktop: data[0] = the surface, moved
+
+typedef struct {
+    int owner;                     // pid dell'app; 0 = posto libero
+    uint32_t va;                   // where it is (in the app and in the desktop)
+    uint32_t npages;               // its pages: the header and the pixels
+    uint32_t* frames;              // their physical frames (kmalloc)
+} surface_t;
+static surface_t** surfs_p = 0;
+static int surfs_n = 0, surfs_cap = 0;
+#define SURF(i) (*surfs_p[i])
+static int table_grow(void*** t, int* cap, int n);   // with the pipes, below
+static int surf_valid(int id) { return id >= 0 && id < surfs_n && SURF(id).owner != 0; }
+
+// The zone's pages in use, one bit each
+static uint32_t surf_zone_used[SURF_ZONE_PAGES_MAX / 32];
+
+// A free run of n pages in the zone: its address, 0 if there is none
+static uint32_t surf_va_alloc(uint32_t n) {
+    uint32_t run = 0;
+    for (uint32_t i = 0; i < SURF_ZONE_PAGES; i++) {
+        if (surf_zone_used[i >> 5] & (1u << (i & 31))) { run = 0; continue; }
+        if (++run == n) {
+            uint32_t first = i + 1 - n;
+            for (uint32_t k = first; k <= i; k++) surf_zone_used[k >> 5] |= 1u << (k & 31);
+            return USER_SURF_BASE + first * 4096;
+        }
+    }
+    return 0;
+}
+
+static void surf_va_free(uint32_t va, uint32_t n) {
+    uint32_t first = (va - USER_SURF_BASE) / 4096;
+    for (uint32_t k = first; k < first + n && k < SURF_ZONE_PAGES; k++) surf_zone_used[k >> 5] &= ~(1u << (k & 31));
+}
+
+// Una pagina vuota, sempre la stessa, che prende il posto di quelle di una
+// superficie chiusa nella memoria del desktop (vedi surface_destroy)
+static uint32_t surf_blank_frame = 0;
+
+// Come stanno le pagine della superficie id nello spazio di pid:
+// SURF_ON le sue, SURF_OFF nessuna, SURF_BLANK la pagina vuota ovunque
+#define SURF_OFF   0
+#define SURF_ON    1
+#define SURF_BLANK 2
+static void surf_map_range(int pid, uint32_t va0, uint32_t n, const uint32_t* frames, int mode) {
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t va = va0 + i * 4096;
+        uint32_t* pt = user_space_table(pid, (va - USER_BASE) >> 22, mode != SURF_OFF);
+        if (!pt) continue;                   // togliendo: la tabella non c'e', niente da fare
+        uint32_t f = (mode == SURF_ON) ? frames[i] : surf_blank_frame;
+        pt[(va >> 12) & 1023] = (mode == SURF_OFF || !f) ? 0 : (f | 0x07 | PTE_DEVICE);
+    }
+    if (user_space_pid == pid) asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+    // Pages taken away or replaced (a blank page by a surface's own): pid
+    // may be running on another processor
+    tlb_shootdown();
+}
+static void surface_map(int pid, int id, int mode) {
+    surf_map_range(pid, SURF(id).va, SURF(id).npages, SURF(id).frames, mode);
+}
+
+static void surf_blank_ready(void) {
+    if (surf_blank_frame) return;
+    surf_blank_frame = pfa_alloc_low();
+    if (surf_blank_frame) {
+        uint32_t* p = (uint32_t*)surf_blank_frame;
+        for (int k = 0; k < 1024; k++) p[k] = 0;
+    }
+}
+
+// A place in the zone and its pages, zeroed: 1 if it worked (the surface
+// keeps nothing otherwise)
+static int surf_pages_new(surface_t* s, uint32_t bytes) {
+    uint32_t n = (bytes + 4095) / 4096;
+    if (n < 2) n = 2;                         // the header and at least a page of pixels
+    s->va = surf_va_alloc(n);
+    if (!s->va) return 0;
+    s->frames = (uint32_t*)kmalloc(n * sizeof(uint32_t));
+    if (!s->frames) { surf_va_free(s->va, n); s->va = 0; return 0; }
+    s->npages = n;
+    for (uint32_t i = 0; i < n; i++) s->frames[i] = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t f = pfa_alloc_frame();
+        if (!f) {
+            for (uint32_t k = 0; k < i; k++) pfa_free_frame(s->frames[k]);
+            kfree(s->frames); s->frames = 0;
+            surf_va_free(s->va, n); s->va = 0; s->npages = 0;
+            return 0;
+        }
+        uint32_t* p = (uint32_t*)kmap(f, KMAP_COPY_TO);
+        for (int k = 0; k < 1024; k++) p[k] = 0;
+        s->frames[i] = f;
+    }
+    return 1;
+}
+
+static void surf_pages_free(uint32_t va, uint32_t n, uint32_t* frames) {
+    for (uint32_t i = 0; i < n; i++) if (frames[i]) pfa_free_frame(frames[i]);
+    kfree(frames);
+    surf_va_free(va, n);
+}
+
+// Chiude una superficie. Al desktop le pagine non si tolgono: potrebbe
+// essere fermo a meta' della copia di questa finestra, e alla ripresa
+// andrebbe in crash. Si fanno puntare a una pagina vuota, e un messaggio
+// WIN_GONE (104) gli dice di togliere la finestra.
+#define WIN_GONE 104
+static void surface_destroy(int id) {
+    if (!surf_valid(id)) return;
+    surface_t* s = &SURF(id);
+    surface_map(s->owner, id, SURF_OFF);
+    int de = display_owner_pid;
+    if (de > 0 && de != s->owner) {
+        surf_blank_ready();
+        surface_map(de, id, SURF_BLANK);
+        msg_t m;
+        m.type = WIN_GONE;
+        m.data[0] = (uint32_t)id;
+        msg_send(0, de, &m);                 // dal kernel: pid 0
+    }
+    surf_pages_free(s->va, s->npages, s->frames);
+    s->frames = 0; s->va = 0; s->npages = 0;
+    s->owner = 0;
+}
+
+// A free surface number; with none, a new one. -1 without memory.
+static int surf_alloc_id(void) {
+    for (int i = 0; i < surfs_n; i++) if (SURF(i).owner == 0) return i;
+    if (!table_grow((void***)&surfs_p, &surfs_cap, surfs_n)) return -1;
+    surface_t* t = (surface_t*)kmalloc(sizeof(surface_t));
+    if (!t) return -1;
+    t->owner = 0; t->va = 0; t->npages = 0; t->frames = 0;
+    surfs_p[surfs_n] = t;
+    return surfs_n++;
+}
+
+// Crea una superficie di bytes (intestazione compresa) per pid e la mostra
+// anche al desktop, se c'e'. Restituisce il suo numero, o -1 (memoria o
+// zona esaurite).
+static int surface_create(int pid, uint32_t bytes) {
+    if (!bytes) bytes = SURF_DEFAULT_BYTES;
+    if (bytes > USER_SURF_END - USER_SURF_BASE) return -1;
+    int id = surf_alloc_id();
+    if (id < 0) return -1;
+    if (!surf_pages_new(&SURF(id), bytes)) return -1;
+    SURF(id).owner = pid;
+    surface_map(pid, id, SURF_ON);
+    if (display_owner_pid > 0 && display_owner_pid != pid) surface_map(display_owner_pid, id, SURF_ON);
+    return id;
+}
+
+// A new size for a surface (its window grew, or shrank a lot): new pages
+// at a new place, the header copied over; the old place goes blank for the
+// desktop (which may be copying from it) and SURF_MOVED tells it. If the
+// pages it has are enough, and not more than four times too many, nothing
+// changes. Returns its address (the new one, or the same); 0 if it could
+// not (the old pages stay).
+static uint32_t surface_resize(int id, uint32_t bytes) {
+    if (!surf_valid(id)) return 0;
+    surface_t* s = &SURF(id);
+    uint32_t n = (bytes + 4095) / 4096;
+    if (n < 2) n = 2;
+    if (n <= s->npages && n * 4 >= s->npages) return s->va;
+    surface_t nw;
+    if (!surf_pages_new(&nw, bytes)) return 0;
+    // the header (title, menus...) goes with it
+    uint32_t* from = (uint32_t*)kmap(s->frames[0], KMAP_COPY_FROM);
+    uint32_t* to = (uint32_t*)kmap(nw.frames[0], KMAP_COPY_TO);
+    for (int k = 0; k < 1024; k++) to[k] = from[k];
+    int de = display_owner_pid;
+    surface_map(s->owner, id, SURF_OFF);
+    if (de > 0 && de != s->owner) { surf_blank_ready(); surface_map(de, id, SURF_BLANK); }
+    surf_pages_free(s->va, s->npages, s->frames);
+    s->va = nw.va; s->npages = nw.npages; s->frames = nw.frames;
+    surface_map(s->owner, id, SURF_ON);
+    if (de > 0 && de != s->owner) {
+        surface_map(de, id, SURF_ON);
+        msg_t m;
+        m.type = SURF_MOVED;
+        m.data[0] = (uint32_t)id;
+        msg_send(0, de, &m);
+    }
+    return s->va;
+}
+
+// Il desktop che prende lo schermo deve vedere anche le superfici gia' nate
+static void surface_map_all(int pid) {
+    for (int i = 0; i < surfs_n; i++)
+        if (SURF(i).owner != 0 && SURF(i).owner != pid) surface_map(pid, i, SURF_ON);
+}
+
+// ============================================================================
+// FLUSSI, TUBI E PROCESSI: i mattoni del terminale e della shell
+// Come su Unix, ogni processo ha dei descrittori: 0 e' il suo ingresso, 1 la
+// sua uscita, 2 l'uscita degli errori. Un descrittore puo' puntare a un capo
+// di un tubo: un buffer del kernel in cui un processo scrive e un altro
+// legge. Chi legge da un tubo vuoto dorme finche' qualcuno scrive; quando
+// nessuno puo' piu' scriverci, legge la fine del flusso (0 byte). Cosi' la
+// shell collega i programmi fra loro: "ls | grep txt".
+// Un programma si lancia con spawn, dicendo quali flussi passargli e con
+// quale riga di comando; il padre aspetta che finisca con wait e ne legge
+// il codice d'uscita. Ogni processo ha anche una cartella corrente.
+// ============================================================================
+#define PIPE_SIZE  4096
+#define FD_PIPE_R  (1 << 16)    // descrittore: capo di lettura del tubo (indice nei 16 bit bassi)
+#define FD_PIPE_W  (2 << 16)    // descrittore: capo di scrittura
+#define FD_FILE    (4 << 16)    // descrittore: un file aperto (vedi FILE COME FLUSSI)
+#define EBADF_K    (-9)         // descrittore non valido: la libreria usa il vecchio terminale
+
+// A free descriptor of pid: the first empty one; with none the table
+// doubles (no fixed number of open descriptors). -1 without memory.
+static int fd_alloc(int pid) {
+    process_t* p = PT(pid);
+    for (int i = 0; i < p->nfds; i++) if (!p->fds[i]) return i;
+    int n = p->nfds ? 2 * p->nfds : FD_FIRST;
+    int* t = (int*)kmalloc(n * sizeof(int));
+    if (!t) return -1;
+    for (int i = 0; i < n; i++) t[i] = i < p->nfds ? p->fds[i] : 0;
+    int* old = p->fds;
+    int was = p->nfds;
+    p->fds = t;
+    p->nfds = n;
+    // the first slots' tables are static (proc_boot_fds)
+    if (old && (old < &proc_boot_fds[0][0] || old >= &proc_boot_fds[0][0] + PROC_FIRST * FD_FIRST)) kfree(old);
+    return was;
+}
+
+typedef struct {
+    int used;
+    int readers, writers;       // quanti descrittori aperti per capo
+    uint32_t head, count;       // dove si legge, quanti byte ci sono
+    char buf[PIPE_SIZE];
+} pipe_t;
+// The pipes, as many as memory allows: a table of pointers that doubles
+// (an index fits the descriptor's low 16 bits, so at most 65535)
+static pipe_t** pipes_p = 0;
+static int pipes_n = 0, pipes_cap = 0;
+#define PIPE(i) (*pipes_p[i])
+#define TABLE_IDX_MAX 0xFFFF
+
+// Doubles a table of pointers (the old one is kept: it may still be read)
+static int table_grow(void*** t, int* cap, int n) {
+    if (n < *cap) return 1;
+    int nc = *cap ? 2 * *cap : 16;
+    void** nt = (void**)kmalloc(nc * sizeof(void*));
+    if (!nt) return 0;
+    for (int i = 0; i < n; i++) nt[i] = (*t)[i];
+    *t = nt;
+    *cap = nc;
+    return 1;
+}
+
+// A free pipe; with none, a new one. -1 without memory.
+static int pipe_alloc(void) {
+    for (int i = 0; i < pipes_n; i++) if (!PIPE(i).used) return i;
+    if (pipes_n >= TABLE_IDX_MAX || !table_grow((void***)&pipes_p, &pipes_cap, pipes_n)) return -1;
+    pipe_t* t = (pipe_t*)kmalloc(sizeof(pipe_t));
+    if (!t) return -1;
+    t->used = 0;
+    pipes_p[pipes_n] = t;
+    return pipes_n++;
+}
+
+// La riga di comando del programma sta in una pagina della sua memoria, sotto
+// lo stack; la libreria la divide in argv prima di chiamare main
+#define USER_ARGS  (USER_STACK_LOW - 4096)
+#define ARGS_MAX   1024
+
+// Sveglia chi dorme su questo tubo, e chi lo tiene d'occhio (fd_poll)
+// mentre aspetta altro, per esempio un messaggio
+static void pipe_wake(int idx) {
+    for (int p = 1; p < proc_n; p++)
+        if (PROC(p).active && PROC(p).waiting_for_input == 2 &&
+            (PROC(p).wait_pipe == idx || PROC(p).watch_pipe == idx))
+            PROC(p).waiting_for_input = 0;
+}
+
+
+// ----------------------------------------------------------------------------
+// FILE COME FLUSSI: open restituisce un descrittore su un file, cosi' la
+// shell puo' mandarci l'uscita di un comando ("ls > elenco.txt") o
+// prenderne l'ingresso ("grep x < note.txt"). Il driver ext2 scrive i file
+// interi: un file aperto in scrittura raccoglie i dati in memoria e va su
+// disco quando si chiude l'ultimo descrittore. In lettura si legge a pezzi.
+// ----------------------------------------------------------------------------
+#define FILE_MAX    (4 * 1024 * 1024)    // tetto di un file scritto cosi'
+#define F_READ      0
+#define F_WRITE     1                    // nuovo, o svuotato
+#define F_APPEND    2                    // in coda a quello che c'era
+
+typedef struct {
+    int used, refs;
+    int mode;
+    char path[128];
+    uint32_t pos, size;                  // lettura
+    char* data;                          // scrittura: il contenuto
+    uint32_t len, cap;
+} kfile_t;
+// The open files, as many as memory allows (like the pipes)
+static kfile_t** kfiles_p = 0;
+static int kfiles_n = 0, kfiles_cap = 0;
+#define KFILE(i) (*kfiles_p[i])
+
+// A free open file; with none, a new one. -1 without memory.
+static int kfile_alloc(void) {
+    for (int i = 0; i < kfiles_n; i++) if (!KFILE(i).used) return i;
+    if (kfiles_n >= TABLE_IDX_MAX || !table_grow((void***)&kfiles_p, &kfiles_cap, kfiles_n)) return -1;
+    kfile_t* t = (kfile_t*)kmalloc(sizeof(kfile_t));
+    if (!t) return -1;
+    t->used = 0;
+    t->data = 0;
+    kfiles_p[kfiles_n] = t;
+    return kfiles_n++;
+}
+
+static void abs_path(const char* p, char* out);   // piu' sotto, con la cartella corrente
+
+// Il disco si usa uno alla volta (lo stesso lucchetto delle syscall 4 e 10)
+static void vfs_acquire(void) {
+    while (vfs_lock == 1) asm volatile("int $0x81");   // let the holder finish
+    vfs_lock = 1;
+}
+static void vfs_release(void) { vfs_lock = 0; }
+
+// Tipo (0 file, 1 cartella) e grandezza; 0 se esiste, -1 se no
+static int path_stat(const char* full, int* type, uint32_t* size) {
+    uint32_t ino = ext2_resolve_path(full);
+    if (!ino) return -1;
+    ext2_inode_t in = ext2_get_inode_struct(ino);
+    *type = ((in.i_mode & 0xF000) == 0x4000) ? 1 : 0;
+    *size = in.i_size;
+    return 0;
+}
+
+// La cartella che contiene full esiste?
+static int parent_exists(const char* full) {
+    char par[128];
+    int k = 0, last = 0;
+    for (; full[k] && k < 127; k++) { par[k] = full[k]; if (full[k] == '/') last = k; }
+    if (last == 0) { par[0] = '/'; par[1] = '\0'; }
+    else par[last] = '\0';
+    int t; uint32_t sz;
+    return path_stat(par, &t, &sz) == 0 && t == 1;
+}
+
+// The contents of a file open for writing reach the disk (ext2 writes over
+// the old file)
+static void kfile_flush(kfile_t* f) {
+    if (f->mode == F_READ) return;
+    vfs_acquire();
+    ext2_write_file(f->path, f->data ? f->data : "", f->len);
+    vfs_release();
+}
+
+static void kfile_drop(int idx) {
+    kfile_t* f = &KFILE(idx);
+    if (!f->used || --f->refs > 0) return;
+    kfile_flush(f);
+    if (f->data) kfree(f->data);
+    f->data = 0;
+    f->used = 0;
+}
+
+// open: un descrittore libero sul file; -1 se non si puo'
+static int sys_open(const char* path, int mode) {
+    char full[128];
+    abs_path(path, full);
+    int idx = -1, fd = -1;
+    idx = kfile_alloc();
+    fd = fd_alloc(current_pid);
+    if (idx < 0 || fd < 0) return -1;
+
+    vfs_acquire();
+    int t = -1; uint32_t sz = 0;
+    int esiste = path_stat(full, &t, &sz) == 0;
+    vfs_release();
+    if (esiste && t == 1) return -1;                      // e' una cartella
+    if (mode == F_READ && !esiste) return -1;
+    if (mode != F_READ && !esiste && !parent_exists(full)) return -1;
+
+    kfile_t* f = &KFILE(idx);
+    f->used = 1; f->refs = 1; f->mode = mode;
+    for (int i = 0; i < 128; i++) f->path[i] = full[i];
+    f->pos = 0; f->size = sz;
+    f->data = 0; f->len = 0; f->cap = 0;
+    if (mode == F_APPEND && esiste && sz > 0) {
+        // In coda: si parte da quello che c'era
+        f->cap = sz + 4096;
+        f->data = (char*)kmalloc(f->cap);
+        if (!f->data) { f->used = 0; return -1; }
+        vfs_acquire();
+        ext2_read_range(full, 0, (uint8_t*)f->data, sz, &f->len);
+        vfs_release();
+    }
+    PROC(current_pid).fds[fd] = FD_FILE | idx;
+    return fd;
+}
+
+static int kfile_read(int idx, char* buf, int n) {
+    kfile_t* f = &KFILE(idx);
+    if (f->mode != F_READ) return EBADF_K;
+    uint32_t got = 0;
+    vfs_acquire();
+    ext2_read_range(f->path, f->pos, (uint8_t*)buf, (uint32_t)n, &got);
+    vfs_release();
+    f->pos += got;
+    return (int)got;
+}
+
+static int kfile_write(int idx, const char* buf, int n) {
+    kfile_t* f = &KFILE(idx);
+    if (f->mode == F_READ) return EBADF_K;
+    if (f->len + n > FILE_MAX) return -1;
+    if (f->len + n > f->cap) {
+        uint32_t cap = f->cap ? f->cap : 4096;
+        while (cap < f->len + n) cap *= 2;
+        char* nd = (char*)kmalloc(cap);
+        if (!nd) return -1;
+        for (uint32_t i = 0; i < f->len; i++) nd[i] = f->data[i];
+        if (f->data) kfree(f->data);
+        f->data = nd;
+        f->cap = cap;
+    }
+    for (int i = 0; i < n; i++) f->data[f->len++] = buf[i];
+    return n;
+}
+
+// Un descrittore in piu' sullo stesso capo (spawn lo passa al figlio)
+static void fd_ref(int v) {
+    int idx = v & 0xFFFF;
+    if (v & FD_FILE) { if (idx < kfiles_n && KFILE(idx).used) KFILE(idx).refs++; return; }
+    if (idx >= pipes_n || !PIPE(idx).used) return;
+    if (v & FD_PIPE_R) PIPE(idx).readers++;
+    if (v & FD_PIPE_W) PIPE(idx).writers++;
+}
+
+// Un descrittore chiuso: quando un tubo non ha piu' capi aperti si libera
+static void fd_drop(int v) {
+    if (!v) return;
+    int idx = v & 0xFFFF;
+    if (v & FD_FILE) { if (idx < kfiles_n) kfile_drop(idx); return; }
+    if (idx >= pipes_n || !PIPE(idx).used) return;
+    if ((v & FD_PIPE_R) && PIPE(idx).readers > 0) PIPE(idx).readers--;
+    if ((v & FD_PIPE_W) && PIPE(idx).writers > 0) PIPE(idx).writers--;
+    if (PIPE(idx).readers == 0 && PIPE(idx).writers == 0) PIPE(idx).used = 0;
+    pipe_wake(idx);    // chi legge vede la fine, chi scrive vede che non c'e' piu' nessuno
+}
+
+static int watch_ready(int pid) {
+    int idx = PROC(pid).watch_pipe;
+    if (idx < 0 || idx >= pipes_n || !PIPE(idx).used) return 0;
+    return PIPE(idx).count > 0 || PIPE(idx).writers == 0;
+}
+
+static int pipe_readable(int pid) {
+    pipe_t* t = &PIPE(PROC(pid).wait_pipe);
+    return t->count > 0 || t->writers == 0;
+}
+static int pipe_writable(int pid) {
+    pipe_t* t = &PIPE(PROC(pid).wait_pipe);
+    return t->count < PIPE_SIZE || t->readers == 0;
+}
+static int child_done(int pid) {
+    int c = PROC(pid).wait_child;
+    return !PROC(c).active || (PROC(c).stopped && !PROC(c).stop_seen);
+}
+
+// Il valore del descrittore fd del processo corrente, 0 se non c'e'
+static int fd_get(int fd) {
+    if (current_pid <= 0 || fd < 0 || fd >= PROC(current_pid).nfds) return 0;
+    return PROC(current_pid).fds[fd];
+}
+
+// read: al massimo n byte; restituisce quanti (0 = fine del flusso)
+static int sys_read(int fd, char* buf, int n) {
+    int v = fd_get(fd);
+    if (v & FD_FILE) return kfile_read(v & 0xFFFF, buf, n);
+    if (!(v & FD_PIPE_R)) return EBADF_K;
+    int idx = v & 0xFFFF;
+    // Il tubo tenuto d'occhio (fd_poll) non deve interrompere questa attesa
+    int watch = PROC(current_pid).watch_pipe;
+    PROC(current_pid).watch_pipe = -1;
+    PROC(current_pid).wait_pipe = idx;
+    wait_until(pipe_readable, ATTESA_SEMPRE);
+    PROC(current_pid).wait_pipe = -1;
+    PROC(current_pid).watch_pipe = watch;
+    pipe_t* t = &PIPE(idx);
+    int got = 0;
+    while (got < n && t->count > 0) {
+        buf[got++] = t->buf[t->head];
+        t->head = (t->head + 1) % PIPE_SIZE;
+        t->count--;
+    }
+    if (got) pipe_wake(idx);           // c'e' posto: chi scriveva puo' ripartire
+    return got;
+}
+
+// write: scrive tutti gli n byte, aspettando se il tubo e' pieno; -1 se
+// nessuno legge piu' (come EPIPE su Unix)
+static int sys_write(int fd, const char* buf, int n) {
+    int v = fd_get(fd);
+    if (v & FD_FILE) return kfile_write(v & 0xFFFF, buf, n);
+    if (!(v & FD_PIPE_W)) return EBADF_K;
+    int idx = v & 0xFFFF;
+    int put = 0;
+    int watch = PROC(current_pid).watch_pipe;   // vedi sys_read
+    PROC(current_pid).watch_pipe = -1;
+    while (put < n) {
+        PROC(current_pid).wait_pipe = idx;
+        wait_until(pipe_writable, ATTESA_SEMPRE);
+        PROC(current_pid).wait_pipe = -1;
+        pipe_t* t = &PIPE(idx);
+        if (t->readers == 0) { PROC(current_pid).watch_pipe = watch; return put ? put : -1; }
+        while (put < n && t->count < PIPE_SIZE) {
+            t->buf[(t->head + t->count) % PIPE_SIZE] = buf[put++];
+            t->count++;
+        }
+        pipe_wake(idx);                // c'e' da leggere
+    }
+    PROC(current_pid).watch_pipe = watch;
+    return put;
+}
+
+// pipe: due descrittori liberi, fds[0] per leggere e fds[1] per scrivere
+static int sys_pipe(int* out) {
+    int idx = pipe_alloc();
+    if (idx < 0) return -1;
+    int a = fd_alloc(current_pid);
+    if (a < 0) return -1;
+    PROC(current_pid).fds[a] = FD_PIPE_R | idx;      // taken, before looking for the second
+    int b = fd_alloc(current_pid);
+    if (b < 0) { PROC(current_pid).fds[a] = 0; return -1; }
+    PIPE(idx).used = 1;
+    PIPE(idx).readers = 1;
+    PIPE(idx).writers = 1;
+    PIPE(idx).head = PIPE(idx).count = 0;
+    PROC(current_pid).fds[a] = FD_PIPE_R | idx;
+    PROC(current_pid).fds[b] = FD_PIPE_W | idx;
+    out[0] = a;
+    out[1] = b;
+    return 0;
+}
+
+// fd_poll: quanti byte si possono leggere subito da fd (0 nessuno, -1 fine
+// del flusso), senza aspettare. Da qui in poi il tubo sveglia il processo
+// anche mentre aspetta altro: e' cosi' che il terminale aspetta insieme i
+// tasti (messaggi del desktop) e l'uscita della shell (un tubo).
+static int sys_poll(int fd) {
+    int v = fd_get(fd);
+    if (v & FD_FILE) {                     // un file e' sempre pronto
+        kfile_t* f = &KFILE(v & 0xFFFF);
+        return (f->pos < f->size) ? (int)(f->size - f->pos) : -1;
+    }
+    if (!(v & FD_PIPE_R)) return EBADF_K;
+    int idx = v & 0xFFFF;
+    PROC(current_pid).watch_pipe = idx;
+    if (PIPE(idx).count > 0) return (int)PIPE(idx).count;
+    return PIPE(idx).writers == 0 ? -1 : 0;
+}
+
+static int sys_close(int fd) {
+    int v = fd_get(fd);
+    if (!v) return EBADF_K;
+    PROC(current_pid).fds[fd] = 0;
+    fd_drop(v);
+    return 0;
+}
+
+// Percorso assoluto e ripulito da "." e "..", a partire dalla cartella
+// corrente del processo. out ha almeno 128 byte.
+static void abs_path(const char* p, char* out) {
+    char tmp[256];
+    int k = 0;
+    if (p[0] != '/' && current_pid > 0) {
+        const char* c = PROC(current_pid).cwd;
+        while (c[k] && k < 127) { tmp[k] = c[k]; k++; }
+        if (k == 0 || tmp[k - 1] != '/') tmp[k++] = '/';
+    }
+    for (int i = 0; p[i] && k < 255; i++) tmp[k++] = p[i];
+    tmp[k] = '\0';
+
+    // Si ricostruisce un pezzo alla volta: "." si salta, ".." toglie l'ultimo
+    int o = 0;
+    out[o++] = '/';
+    int i = 0;
+    while (tmp[i]) {
+        while (tmp[i] == '/') i++;
+        if (!tmp[i]) break;
+        int s0 = i;
+        while (tmp[i] && tmp[i] != '/') i++;
+        int len = i - s0;
+        if (len == 1 && tmp[s0] == '.') continue;
+        if (len == 2 && tmp[s0] == '.' && tmp[s0 + 1] == '.') {
+            if (o > 1) { o--; while (o > 1 && out[o - 1] != '/') o--; if (o > 1) o--; }
+            if (o == 0) o = 1;
+            continue;
+        }
+        if (o > 1) out[o++] = '/';
+        for (int j = 0; j < len && o < 126; j++) out[o++] = tmp[s0 + j];
+    }
+    out[o] = '\0';
+}
+
+// La riga di comando nella memoria del figlio, in una pagina sua
+static void spawn_put_args(int pid, const char* cmdline) {
+    uint32_t va = USER_ARGS;
+    uint32_t* pt = user_space_table(pid, (va - USER_BASE) >> 22, 1);
+    if (!pt) return;
+    uint32_t f = pfa_alloc_frame();
+    if (!f) return;
+    char* dst = (char*)kmap(f, KMAP_COPY_TO);
+    int i = 0;
+    if (cmdline) while (cmdline[i] && i < ARGS_MAX - 1) { dst[i] = cmdline[i]; i++; }
+    for (; i < 4096; i++) dst[i] = 0;
+    pt[(va >> 12) & 1023] = f | 0x07;
+}
+
+int get_free_pid();                                    // piu' sotto, coi processi
+int create_process(void (*entry_point)(), int is_virtual, int pid);
+static void fpu_state_clean(int pid);   // with the scheduler
+
+// Avvia un .edxi: memoria (edxi_load) e processo. Tutte le strade che
+// lanciano app (spawn, la syscall 35, la console all'avvio) passano da qui.
+// Le finestre non sono affare del kernel: un'app grafica disegna nella sua
+// superficie e la mostra il desktop. Restituisce il pid, o -1 dopo aver
+// scritto il motivo nel registro.
+// The process spawn_edxi made has all it needs: it may run now
+static void spawn_ready(int pid) { if (pid >= 0 && pid < proc_n) PROC(pid).starting = 0; }
+
+static int spawn_edxi(const char* path) {
+    int pid = get_free_pid();
+    if (pid == -1) {
+        print_term("ERROR: maximum number of processes reached.");
+        return -1;
+    }
+
+    int is_gui = 0, is_virtual = 0;
+    const char* err = 0;
+    if (!edxi_load(pid, path, &is_gui, &is_virtual, &err)) {
+        print_term(err);
+        return -1;
+    }
+
+    // Il codice parte subito dopo i 16 byte dell'intestazione EDXI
+    void (*app_func)(void) = (void (*)(void))(USER_BASE + 16);
+    // made with interrupts off and marked "starting" before they come back:
+    // no tick can run it before spawn_ready
+    uint32_t fl;
+    asm volatile("pushf; pop %0; cli" : "=r"(fl) : : "memory");
+    create_process(app_func, is_virtual, pid);
+    PROC(pid).starting = 1;
+    asm volatile("push %0; popf" : : "r"(fl) : "memory");
+    // Il nome per ps: il file senza cartella e senza ".edxi"
+    {
+        const char* b = path;
+        for (const char* q = path; *q; q++) if (*q == '/') b = q + 1;
+        int k = 0;
+        while (b[k] && k < 23 && !(b[k] == '.' && b[k+1] == 'e' && b[k+2] == 'd')) {
+            PROC(pid).name[k] = b[k]; k++;
+        }
+        PROC(pid).name[k] = '\0';
+    }
+    return pid;
+}
+
+// spawn: lancia path con la riga di comando cmdline. in, out ed err sono i
+// descrittori del padre da dare al figlio come 0, 1 e 2 (-1: gli stessi del
+// padre). Restituisce il pid, -1 se non parte.
+static int sys_spawn(const char* path, const char* cmdline, int in, int out, int err) {
+    char full[128];
+    abs_path(path, full);
+    int pid = spawn_edxi(full);
+    if (pid < 0) return -1;
+
+    int src[3] = { in, out, err };
+    for (int f = 0; f < 3; f++) {
+        int pf = (src[f] < 0) ? f : src[f];
+        int v = (pf < PROC(current_pid).nfds) ? PROC(current_pid).fds[pf] : 0;
+        PROC(pid).fds[f] = v;
+        fd_ref(v);
+    }
+    for (int i = 0; i < 128; i++) PROC(pid).cwd[i] = PROC(current_pid).cwd[i];
+    PROC(pid).parent_pid = current_pid;
+    PROC(pid).session = PROC(current_pid).session;   // inherited, as fork does
+    PROC(pid).pgroup = PROC(current_pid).pgroup;
+    spawn_put_args(pid, cmdline);
+    spawn_ready(pid);
+    return pid;
+}
+
+// wait: aspetta che il figlio pid finisca; in *status il suo codice d'uscita
+static int sys_wait(int pid, int* status) {
+    if (pid <= 0 || pid >= proc_n || PROC(pid).parent_pid != current_pid) return -1;
+    if (!PROC(pid).active && !PROC(pid).zombie) return -1;
+    PROC(current_pid).wait_child = pid;
+    wait_until(child_done, ATTESA_SEMPRE);
+    if (PROC(pid).active && PROC(pid).stopped) {
+        // It stopped (Ctrl+Z): told once, and it stays the caller's child
+        PROC(pid).stop_seen = 1;
+        if (status) *status = WAIT_STOPPED | PROC(pid).stop_sig;
+        return 0;
+    }
+    if (status) *status = PROC(pid).exit_code;
+    PROC(pid).zombie = 0;          // raccolto: il posto torna libero
+    PROC(pid).parent_pid = 0;
+    return 0;
+}
+
+// Cosa resta da fare quando un processo si chiude: i suoi flussi si
+// chiudono, chi lo aspetta si sveglia, e se ha un padre vivo resta da
+// raccogliere. I suoi figli non hanno piu' nessuno che li raccolga.
+static void stream_close_app(int pid) {
+    for (int f = 0; f < PROC(pid).nfds; f++) {
+        int v = PROC(pid).fds[f];
+        PROC(pid).fds[f] = 0;
+        fd_drop(v);
+    }
+    int par = PROC(pid).parent_pid;
+    PROC(pid).zombie = (par > 0 && PROC(par).active);
+    for (int c = 1; c < proc_n; c++) {
+        if (PROC(c).parent_pid != pid) continue;
+        PROC(c).parent_pid = 0;
+        if (!PROC(c).active) PROC(c).zombie = 0;
+    }
+    if (par > 0 && PROC(par).active && PROC(par).wait_child == pid &&
+        PROC(par).waiting_for_input == 2)
+        PROC(par).waiting_for_input = 0;
+}
+
+
+// ============================================================================
 // CHIUSURA DI UN'APPLICAZIONE
-// Un'app si chiude in quattro modi: il pulsante X della sua finestra, exit()
-// chiamata dall'app stessa, un crash, il comando kill del terminale. Tutti e
-// quattro passano da qui: ogni effetto della chiusura si scrive una volta
-// sola, in questa funzione, e vale per tutte le strade.
-//
-// Nell'ordine:
-//   1. chiude tutte le finestre del processo, la madre e le figlie
-//   2. libera la sua memoria: stack, pagine fisiche, tabella delle pagine
-//   3. rimette a posto la taskbar, che poteva essere schiacciata sotto una
-//      sua finestra massimizzata
+// Un'app si chiude in tre modi: exit() chiamata dall'app stessa (anche
+// quando il desktop le chiede di chiudere la finestra), un crash, kill. Tutti
+// passano da qui: ogni effetto della chiusura si scrive una volta sola, in
+// questa funzione, e vale per tutte le strade. Libera la memoria (stack,
+// pagine fisiche, tabelle), le superfici, lo schermo se era suo, la casella
+// dei messaggi e i flussi.
 //
 // Non ferma la CPU. Se il processo che si chiude e' quello in esecuzione
 // (exit o crash), chi chiama deve poi usare app_wait_for_end(): quel codice
 // non esiste piu', e non c'e' nulla a cui tornare.
 // ============================================================================
+// Lo stack del kernel di un processo che si e' chiuso da solo: la CPU ci
+// sta ancora sopra (siamo dentro la sua syscall exit, o nel suo crash), e
+// lo restera' finche' lo scheduler non passa ad altro. Liberarlo subito
+// voleva dire usare memoria gia' restituita: chiudendo i flussi, un file
+// scritto va su disco, ext2 chiede memoria con kmalloc e kmalloc poteva
+// restituire proprio questo stack, ancora in uso (lo heap si rompeva). Lo
+// libera piu' tardi il ciclo principale, che gira sul suo stack d'avvio
+// (libera_stack_rimasti), o create_process se il posto si riusa prima.
+
+static void libera_stack_rimasti(void) {
+    for (int p = 1; p < proc_n; p++) {
+        if (!PROC(p).stack_free || PROC(p).active || p == current_pid || PROC(p).on_cpu) continue;
+        kfree((void*)PROC(p).stack_free);
+        PROC(p).stack_free = 0;
+    }
+}
+
 static void close_app(int pid) {
-    if (pid <= 0 || pid >= MAX_PROCESSES || !process_table[pid].active) return;
+    if (pid <= 0 || pid >= proc_n || !PROC(pid).active) return;
 
-    // 1. Le finestre
-    for (int w = 0; w < MAX_WINDOWS; w++) {
-        if (windows[w].active && windows[w].owner_pid == pid) {
-            windows[w].active = 0;
-        }
-    }
-
-    // 2. La memoria. Il processo si segna come spento per primo: da questo
+    // La memoria. Il processo si segna come spento per primo: da questo
     //    momento lo scheduler non lo scegliera' piu'.
-    process_table[pid].active = 0;
-    kfree((void*)process_table[pid].stack_base);
+    PROC(pid).active = 0;
+    // Running on another processor: that one leaves its code first (an IPI
+    // brings it into the kernel, where it waits for the lock and then
+    // switches to someone else), before its pages go back
+    cpu_kick_process(pid);
+    user_space_free(pid);
+    for (int i = 0; i < surfs_n; i++)
+        if (SURF(i).owner == pid) surface_destroy(i);
+    if (display_owner_pid == pid) display_release();
+    for (int p = 0; p < proc_n; p++)       // non tornera' piu' a lui
+        if (PROC(p).display_prev == pid) PROC(p).display_prev = 0;
+    PROC(pid).mb_head = PROC(pid).mb_tail = 0;
+    stream_close_app(pid);
 
-    uint32_t* pt = process_table[pid].page_table;
-    if (pt) {
-        for (int i = 0; i < 1024; i++) {
-            if (pt[i] & 0x01) {   // Pagina presente: restituiamo il frame fisico
-                pfa_free_frame(pt[i] & 0xFFFFF000);
-            }
+    // Lo stack del kernel per ultimo, e solo se non ci stiamo sopra
+    // (or another processor still is: it is waiting for the lock on it)
+    if (pid == current_pid || PROC(pid).on_cpu) PROC(pid).stack_free = PROC(pid).stack_base;
+    else kfree((void*)PROC(pid).stack_base);
+
+    // A session leader (a terminal) is gone: everything its session still
+    // runs goes too, like Linux's hangup. Otherwise an app started from a
+    // closed terminal would live on with nobody to stop it. If the caller
+    // itself is one of them, the syscall handler ends it on the way out.
+    // Those that stopped are continued first, so they can see it.
+    if (PROC(pid).session == pid) {
+        for (int c = 1; c < proc_n; c++) {
+            if (c == pid || !PROC(c).active || PROC(c).session != pid) continue;
+            send_signal(c, SIGHUP);
+            if (PROC(c).active && PROC(c).stopped) send_signal(c, SIGCONT);
         }
-        kfree(pt);
     }
+}
 
-    // 3. La taskbar
-    update_taskbar_state();
-    refresh_requested = 1;
+// ============================================================================
+// SIGNALS, as on Unix. A signal is a short message from the kernel (or
+// another process) that something happened: Ctrl+C (SIGINT), the terminal
+// closed (SIGHUP), please end (SIGTERM), Ctrl+Z (SIGTSTP)... Each has a
+// default action (end the process with exit code 128 + the signal, stop
+// it, or nothing), but a process may ignore it or catch it with a handler
+// of its own (signal() in the library), except SIGKILL and SIGSTOP.
+//
+// A handler runs in the process, in user mode: when the process is about to
+// go back to user mode (at the end of a syscall, or when the scheduler
+// resumes it), signals_deliver puts a frame on its user stack (its
+// registers and FPU as they were, the signal's number, and a return address
+// in the library's trampoline) and sends it to the handler. When the
+// handler returns, the trampoline calls sigreturn (syscall 79), which
+// puts every register back: the program continues where it was. While a
+// handler runs its own signal waits (sig_blocked).
+//
+// Stopping (SIGSTOP, SIGTSTP) only happens at a safe point: in user mode,
+// or asleep in the kernel, never in the middle of kernel work. A stopped
+// process is skipped by the scheduler until SIGCONT. Its parent, if it
+// waits for it (waitpid), wakes up and learns it stopped (WAIT_STOPPED).
+// ============================================================================
+#define SIGFRAME_MAGIC 0x5167F4A3u
+typedef struct {
+    uint32_t ret;               // where the handler returns: the trampoline
+    uint32_t sig;               // the handler's argument
+    uint32_t magic;
+    uint32_t blocked;           // sig_blocked before the handler
+    regs_t regs;                // the process as it was
+    uint8_t fpu[108];
+} sigframe_t;
+
+// The signals that would do something now
+static uint32_t signals_ready(int pid) {
+    return PROC(pid).sig_pending & ~PROC(pid).sig_blocked;
+}
+
+// Stops pid now; its parent learns it if it is waiting for it
+static void do_stop(int pid) {
+    process_t* p = &PROC(pid);
+    p->stopped = 1;
+    p->stop_pending = 0;
+    p->stop_seen = 0;
+    int par = p->parent_pid;
+    if (par > 0 && PROC(par).active) {
+        if (PROC(par).wait_child == pid && PROC(par).waiting_for_input == 2)
+            PROC(par).waiting_for_input = 0;
+        send_signal(par, SIGCHLD);
+    }
+}
+
+// Is pid at a point where it can stop at once? Asleep in the kernel, or
+// preempted in user mode (its saved frame is ring 3)
+static int can_stop_now(int pid) {
+    if (pid == current_pid) return 0;
+    if (PROC(pid).waiting_for_input) return 1;
+    regs_t* r = (regs_t*)PROC(pid).esp;
+    return r && (r->cs & 3) == 3;
+}
+
+static int send_signal(int pid, int sig) {
+    if (pid <= 0 || pid >= proc_n || !PROC(pid).active || sig < 0 || sig >= 32) return -1;
+    if (sig == 0) return 0;                          // only "does it exist?"
+    process_t* p = &PROC(pid);
+    uint32_t h = p->sig_handler[sig];
+    if (sig == SIGKILL) {
+        p->exit_code = 128 + SIGKILL;
+        close_app(pid);
+        return 0;
+    }
+    if (sig == SIGCONT) {                            // always continues; a handler too
+        p->stopped = p->stop_pending = 0;
+        if (h > 1) p->sig_pending |= 1u << sig;
+        return 0;
+    }
+    if (sig == SIGSTOP || (h == 0 && (sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU))) {
+        if (p->stopped) return 0;
+        p->stop_sig = sig;
+        if (can_stop_now(pid)) do_stop(pid);
+        else p->stop_pending = 1;
+        return 0;
+    }
+    if (h == 1) return 0;                            // ignored
+    if (h == 0) {
+        if (sig == SIGCHLD || sig == SIGWINCH) return 0;   // ignored by default
+        p->exit_code = 128 + sig;                    // the default: the end
+        close_app(pid);
+        return 0;
+    }
+    p->sig_pending |= 1u << sig;                     // a handler: at its next return
+    if (p->wait_intr && p->waiting_for_input == 2) p->waiting_for_input = 0;
+    return 0;
+}
+
+// Before pid goes back to user mode with registers r: a pending stop, then
+// the first pending signal with a handler. pid's memory and FPU are the
+// ones loaded. Returns 1 if pid stopped (it must not run now).
+static int signals_deliver(int pid, regs_t* r) {
+    process_t* p = &PROC(pid);
+    if (p->stop_pending) { do_stop(pid); return 1; }
+    uint32_t ready = signals_ready(pid);
+    if (!ready) return 0;
+    int sig = 0;
+    while (!(ready & (1u << sig))) sig++;
+    p->sig_pending &= ~(1u << sig);
+    uint32_t h = p->sig_handler[sig];
+    if (h <= 1 || !p->sig_tramp) return 0;           // changed meanwhile: nothing to run
+
+    // The frame on the user stack, 16-byte aligned for the handler's call
+    uint32_t sp = ((r->uesp - sizeof(sigframe_t) - 16) & ~15u) + 12;
+    if (sp < USER_STACK_LOW || sp + sizeof(sigframe_t) > USER_STACK_TOP) {
+        p->exit_code = 128 + SIGSEGV;                // no room: as Linux, the end
+        close_app(pid);
+        return 1;
+    }
+    sigframe_t* f = (sigframe_t*)sp;
+    f->ret = p->sig_tramp;
+    f->sig = (uint32_t)sig;
+    f->magic = SIGFRAME_MAGIC;
+    f->blocked = p->sig_blocked;
+    f->regs = *r;
+    static uint8_t fpu_tmp[108] __attribute__((aligned(16)));
+    asm volatile("fnsave %0" : "=m"(fpu_tmp));       // also gives the handler a clean FPU
+    for (int i = 0; i < 108; i++) f->fpu[i] = fpu_tmp[i];
+    p->sig_blocked |= 1u << sig;
+    r->uesp = sp;
+    r->eip = h;
+    return 0;
+}
+
+// Syscall 79: the handler returned through the trampoline. Its frame is
+// just above the user stack pointer (the handler's "ret" took the return
+// address): every register goes back as it was.
+static void sys_sigreturn(regs_t* r) {
+    process_t* p = &PROC(current_pid);
+    uint32_t sp = r->uesp - 4;
+    if (sp < USER_STACK_LOW || sp + sizeof(sigframe_t) > USER_STACK_TOP ||
+        ((sigframe_t*)sp)->magic != SIGFRAME_MAGIC) {
+        p->exit_code = 128 + SIGSEGV;
+        close_app(current_pid);
+        return;
+    }
+    sigframe_t* f = (sigframe_t*)sp;
+    f->magic = 0;
+    regs_t saved = f->regs;
+    // Only what the program may change: user selectors, no I/O privilege,
+    // interrupts on
+    saved.cs = 0x1B; saved.ss = 0x23;
+    saved.ds = saved.es = saved.fs = saved.gs = 0x23;
+    saved.eflags = (saved.eflags & 0x00000CD5u) | 0x202u;
+    *r = saved;
+    p->sig_blocked = f->blocked & ~((1u << SIGKILL) | (1u << SIGSTOP));
+    static uint8_t fpu_tmp[108] __attribute__((aligned(16)));
+    for (int i = 0; i < 108; i++) fpu_tmp[i] = f->fpu[i];
+    asm volatile("frstor %0" : : "m"(fpu_tmp));
+}
+
+// Syscall 78: what the process does with sig from now on (0 default,
+// 1 ignore, else a handler; tramp: the library's trampoline). Returns the
+// previous setting, -1 for a signal that cannot be changed.
+static int sys_signal(int sig, uint32_t h, uint32_t tramp) {
+    if (sig <= 0 || sig >= 32 || sig == SIGKILL || sig == SIGSTOP) return -1;
+    process_t* p = &PROC(current_pid);
+    if (h > 1 && (h < USER_BASE || h >= USER_DEV_BASE)) return -1;
+    if (tramp) p->sig_tramp = tramp;
+    int old = (int)p->sig_handler[sig];
+    p->sig_handler[sig] = h;
+    p->sig_pending &= ~(1u << sig);
+    return old;
+}
+
+// Syscall 77: kill(pid, sig); a negative pid is a process group
+static int sys_kill(int pid, int sig) {
+    if (sig < 0 || sig >= 32) return -1;
+    if (pid > 0) return send_signal(pid, sig);
+    if (pid == 0 || pid == -1) return -1;
+    int n = 0;
+    for (int c = 1; c < proc_n; c++)
+        if (PROC(c).active && PROC(c).pgroup == -pid) { send_signal(c, sig); n++; }
+    return n ? 0 : -1;
+}
+
+// The leader of the caller's session, 0 if it has none (or it is gone)
+static int session_leader(void) {
+    int s = PROC(current_pid).session;
+    if (s <= 0 || s >= proc_n || !PROC(s).active || PROC(s).session != s) return 0;
+    return s;
+}
+
+// Ctrl+C, Ctrl+Z: sig goes to the foreground group of the caller's session
+// (never to the leader). Returns how many processes got it.
+static int session_signal(int sig) {
+    int s = session_leader();
+    if (!s) return 0;
+    int fg = PROC(s).fg_group, n = 0;
+    if (fg <= 0) return 0;
+    for (int c = 1; c < proc_n; c++) {
+        if (c == s || !PROC(c).active || PROC(c).session != s ||
+            PROC(c).pgroup != fg) continue;
+        send_signal(c, sig);
+        n++;
+    }
+    return n;
+}
+
+// Is fd a terminal? It is when it writes into a pipe whose reading end is
+// held by the session's leader: the terminal shows what arrives there.
+// Programs use it to colour their output only on screen (ls), as on Linux.
+static int sys_isatty(int fd) {
+    if (fd < 0 || fd >= PROC(current_pid).nfds) return 0;
+    int v = PROC(current_pid).fds[fd];
+    if (!(v & FD_PIPE_W)) return 0;
+    int s = session_leader();
+    if (!s) return 0;
+    for (int f = 0; f < PROC(s).nfds; f++)
+        if (PROC(s).fds[f] == (FD_PIPE_R | (v & 0xFFFF))) return 1;
+    return 0;
+}
+
+// waitpid without waiting: a finished child (pid, or any with -1) is
+// collected and its pid returned; 0 if none has finished yet, -1 if there
+// is no such child
+static int sys_wait_nohang(int pid, int* status) {
+    int any = 0;
+    for (int c = 1; c < proc_n; c++) {
+        if (PROC(c).parent_pid != current_pid) continue;
+        if (pid > 0 && c != pid) continue;
+        if (!PROC(c).active && !PROC(c).zombie) continue;
+        any = 1;
+        if (PROC(c).active && PROC(c).stopped && !PROC(c).stop_seen) {
+            PROC(c).stop_seen = 1;
+            if (status) *status = WAIT_STOPPED | PROC(c).stop_sig;
+            return c;
+        }
+        if (PROC(c).zombie && !PROC(c).active) {
+            if (status) *status = PROC(c).exit_code;
+            PROC(c).zombie = 0;
+            PROC(c).parent_pid = 0;
+            return c;
+        }
+    }
+    return any ? 0 : -1;
 }
 
 // Il processo in esecuzione si e' appena chiuso: si aspetta che lo scheduler
@@ -6513,7 +3653,7 @@ static void app_wait_for_end(void) {
     // IL SALVAVITA: riaccendiamo il timer, altrimenti lo scheduler non
     // arriverebbe mai a toglierci la CPU
     asm volatile("sti");
-    while (1) { asm volatile("hlt"); }
+    while (1) { asm volatile("int $0x81"); }    // gone at once: the scheduler skips us
 }
 
 void kill_process() {
@@ -6523,25 +3663,55 @@ void kill_process() {
 
 
 // Helper: Trova il primo PID libero
-int get_free_pid() {
-    for(int i=1; i<MAX_PROCESSES; i++) {
-        if(!process_table[i].active) return i;
+// A new slot at the end of the table (see THE PROCESSES' TABLE): its
+// process_t and its first descriptors; the table of pointers doubles when
+// full (the old one is kept: it may still be read). -1 without memory.
+static int proc_grow(void) {
+    if (proc_n >= PID_IDLE - 1) return -1;
+    process_t* p = (process_t*)kmalloc(sizeof(process_t));
+    int* f = (int*)kmalloc(FD_FIRST * sizeof(int));
+    if (!p || !f) { if (p) kfree(p); if (f) kfree(f); return -1; }
+    for (uint32_t i = 0; i < sizeof(process_t); i++) ((char*)p)[i] = 0;
+    for (int i = 0; i < FD_FIRST; i++) f[i] = 0;
+    p->fds = f;
+    p->nfds = FD_FIRST;
+    if (proc_n == proc_cap) {
+        process_t** t = (process_t**)kmalloc(2 * proc_cap * sizeof(process_t*));
+        if (!t) { kfree(f); kfree(p); return -1; }
+        for (int i = 0; i < proc_n; i++) t[i] = procs[i];
+        procs = t;
+        proc_cap *= 2;
     }
-    return -1;
+    procs[proc_n] = p;
+    return proc_n++;
 }
 
-int create_process(void (*entry_point)(), int window_id, uint32_t* private_pt, int is_virtual, int parent_window_id, int pid) {
-    if(pid <= 0 || pid >= MAX_PROCESSES) return -1;
+// The first free slot; with none, a new one
+int get_free_pid() {
+    for(int i=1; i<proc_n; i++) {
+        // Un processo finito che il padre non ha ancora raccolto (wait) tiene
+        // il posto: il suo codice d'uscita deve restare leggibile
+        // (nor while a processor is still on its old stack: see close_app)
+        if(!PROC(i).active && !PROC(i).zombie && !PROC(i).on_cpu) return i;
+    }
+    return proc_grow();
+}
 
-    uint32_t* stack = (uint32_t*)kmalloc(4096); // 4KB di Stack privato
-    process_table[pid].stack_base = (uint32_t)stack;
-    process_table[pid].page_table = private_pt; // SALVIAMO LA PAGE TABLE
-    process_table[pid].linked_window = window_id;
-    process_table[pid].parent_window = parent_window_id;
-    process_table[pid].is_critical_io = 0; // INIZIALIZZAZIONE DELLO SCUDO
+// La memoria dell'app (PROC(pid).page_tables) l'ha gia' preparata
+// edxi_load
+int create_process(void (*entry_point)(), int is_virtual, int pid) {
+    if(pid <= 0 || pid >= proc_n) return -1;
+    fpu_state_clean(pid);               // a fresh FPU, not the last owner's
+
+    // Lo stack del processo che aveva questo posto, se non e' ancora
+    // stato liberato (close_app): chi lo usava non tornera' piu'
+    if (PROC(pid).stack_free) { kfree((void*)PROC(pid).stack_free); PROC(pid).stack_free = 0; }
+    uint32_t* stack = (uint32_t*)kmalloc(PROC_STACK_SIZE); // Stack privato del kernel
+    PROC(pid).stack_base = (uint32_t)stack;
+    PROC(pid).is_critical_io = 0; // INIZIALIZZAZIONE DELLO SCUDO
 
     // Andiamo in cima alla RAM privata e scendiamo al contrario
-    uint32_t* st = (uint32_t*)((uint8_t*)stack + 4096);
+    uint32_t* st = (uint32_t*)((uint8_t*)stack + PROC_STACK_SIZE);
 
     // 1. Se l'app esegue 'ret', salterà qui per suicidarsi pulendo la RAM
     *(--st) = (uint32_t)kill_process;
@@ -6553,7 +3723,10 @@ int create_process(void (*entry_point)(), int window_id, uint32_t* private_pt, i
         // === LANCIO IN RING 3 (USER MODE) ===
         // Per andare in Ring 3, IRET pretende 5 valori
         *(--st) = 0x23;                 // SS  (Segmento Dati Utente: 0x20 + Ring 3)
-        *(--st) = 0x40020000;           // ESP (User Stack: 128KB dopo l'inizio. Spazio per le big apps!)
+        // ESP: lo stack dell'app parte dalla cima del suo spazio e scende.
+        // Prima stava a 128 KB dall'inizio, e un'app piu' grande (tcc) se lo
+        // trovava sopra il proprio codice.
+        *(--st) = USER_STACK_TOP;
         *(--st) = 0x0202;               // EFLAGS (Interrupt Abilitati)
         *(--st) = 0x1B;                 // CS  (Segmento Codice Utente: 0x18 + Ring 3)
         *(--st) = (uint32_t)0x40000010; // EIP (Punta dopo l'header EDXI)
@@ -6586,10 +3759,34 @@ int create_process(void (*entry_point)(), int window_id, uint32_t* private_pt, i
     *(--st) = data_seg; // GS
 
     // Salviamo la posizione in cui siamo arrivati
-    process_table[pid].esp = (uint32_t)st;
-    process_table[pid].active = 1;
+    PROC(pid).esp = (uint32_t)st;
+    PROC(pid).active = 1;
     
-    process_table[pid].waiting_for_input = 0;
+    PROC(pid).waiting_for_input = 0;
+    PROC(pid).wake_tick = 0;
+
+    // Flussi e famiglia: un processo appena nato non ne ha. Se lo lancia
+    // spawn, e' spawn a darglieli subito dopo.
+    for (int f = 0; f < PROC(pid).nfds; f++) PROC(pid).fds[f] = 0;
+    PROC(pid).cwd[0] = '/';
+    PROC(pid).cwd[1] = '\0';
+    PROC(pid).parent_pid = 0;
+    PROC(pid).exit_code = 0;
+    PROC(pid).zombie = 0;
+    PROC(pid).wait_pipe = -1;
+    PROC(pid).watch_pipe = -1;
+    PROC(pid).wait_child = 0;
+    PROC(pid).session = PROC(pid).pgroup = PROC(pid).fg_group = 0;
+    PROC(pid).sig_pending = PROC(pid).sig_blocked = 0;
+    for (int i = 0; i < 32; i++) PROC(pid).sig_handler[i] = 0;
+    PROC(pid).sig_tramp = 0;
+    PROC(pid).stopped = PROC(pid).stop_pending = 0;
+    PROC(pid).stop_seen = PROC(pid).stop_sig = 0;
+    PROC(pid).robot_ok = 0;             // the robot's permission is never inherited
+    PROC(pid).wait_intr = 0;
+    PROC(pid).frame = 0;
+    PROC(pid).cpu_ticks = 0;
+    PROC(pid).on_cpu = 0;
     return pid;
 }
 
@@ -6607,7 +3804,9 @@ struct gdt_ptr {
     uint16_t limit; uint32_t base;
 } __attribute__((packed));
 
-struct gdt_entry gdt[6]; // ORA SONO 6 CARTE D'IDENTITà
+// Entries 0-4 the segments, 5 the first processor's TSS, 5 + i the TSS of
+// processor i (see PROCESSORS)
+struct gdt_entry gdt[5 + CPU_MAX];
 struct gdt_ptr gdtp;
 
 void gdt_set_gate(int num, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
@@ -6626,6 +3825,21 @@ struct tss_entry_struct {
 } __attribute__((packed));
 
 struct tss_entry_struct tss_entry;
+static struct tss_entry_struct ap_tss[CPU_MAX];   // the other processors' (index 0 unused)
+
+// Processor i's TSS: its descriptor in the GDT, loaded with ltr (on that
+// processor). Only esp0 and ss0 matter: the stack for coming into the
+// kernel from an app, which the scheduler sets at every switch.
+static void ap_tss_load(int i) {
+    struct tss_entry_struct* t = &ap_tss[i];
+    for (size_t k = 0; k < sizeof(*t); k++) ((uint8_t*)t)[k] = 0;
+    t->ss0 = 0x10;
+    t->iomap_base = sizeof(*t);
+    gdt_set_gate(5 + i, (uint32_t)t, sizeof(*t), 0xE9, 0x00);
+    uint16_t sel = (uint16_t)((5 + i) * 8 + 3);
+    asm volatile("ltr %0" : : "r"(sel));
+    cpus_k[i].tss = t;
+}
 
 void write_tss(int32_t num, uint16_t ss0, uint32_t esp0) {
     uint32_t base = (uint32_t) &tss_entry;
@@ -6638,7 +3852,8 @@ void write_tss(int32_t num, uint16_t ss0, uint32_t esp0) {
 }
 
 void init_gdt() {
-    gdtp.limit = (sizeof(struct gdt_entry) * 6) - 1; 
+    gdtp.limit = (sizeof(struct gdt_entry) * (5 + CPU_MAX)) - 1;
+    for (int i = 6; i < 5 + CPU_MAX; i++) gdt_set_gate(i, 0, 0, 0, 0);
     gdtp.base  = (uint32_t)&gdt;
 
     gdt_set_gate(0, 0, 0, 0, 0); // Nullo
@@ -6662,22 +3877,30 @@ void init_gdt() {
         "ltr %%ax \n"        // Installiamo il TSS nella CPU
         : : "m"(gdtp)
     );
+    cpus_k[0].tss = &tss_entry;
+    cur_tss = &tss_entry;
 }
-
 
 
 // ==========================================
 // TERMINAZIONE FORZATA DELLE APP (Crash)
 // ==========================================
 void terminate_faulting_app(const char* reason) {
-    print_term(reason); 
+    k_take();                    // from an exception in an app: not taken yet
+    print_term(reason);
+    // Anche a chi l'ha lanciata, se c'e': il terminale lo mostra
+    if (PROC(current_pid).fds[2]) {
+        int n = 0;
+        while (reason[n]) n++;
+        sys_write(2, reason, n);
+        sys_write(2, "\n", 1);
+    }
 
-    // Come ogni altra chiusura: anche le finestre dell'app se ne vanno,
-    // invece di restare sullo schermo senza piu' un processo dietro
+    // Come ogni altra chiusura: anche le sue superfici se ne vanno, e il
+    // desktop toglie le finestre
     close_app(current_pid);
     app_wait_for_end();
 }
-
 
 
 // ==========================================
@@ -6686,8 +3909,16 @@ void terminate_faulting_app(const char* reason) {
 void kernel_panic(const char* err_msg) {
     // 1. CHIUDIAMO LE PORTE: Niente più timer, niente più mouse. Il tempo si ferma.
     asm volatile("cli");
+    serial_line("KERNEL PANIC:");
+    serial_line(err_msg);
+    // The other processors stop too (an NMI: see isr_nmi), or they would go
+    // on running apps on a broken kernel
+    system_halting = 1;
+    smp_halt_others();
 
     // 2. Dipingiamo brutalmente tutta la RAM video di Blu Scuro
+    // (before the buffers exist, on the screen itself)
+    if (!backbuffer) { backbuffer = fb; if (fb_pitch) fb_width = fb_pitch; }
     for (int i = 0; i < fb_width * fb_height; i++) {
         backbuffer[i] = 0xFF0000AA; 
     }
@@ -6697,13 +3928,13 @@ void kernel_panic(const char* err_msg) {
     draw_string("                   KERNEL PANIC                   ", 50, 80, 0xFFFFFFFF, 2);
     draw_string("==================================================", 50, 110, 0xFFFFFFFF, 2);
     
-    draw_string("Un errore fatale ha bloccato il sistema.", 50, 160, 0xFFFFFFFF, 1);
-    draw_string("Motivo dell'arresto:", 50, 190, 0xFFFFFFFF, 1);
+    draw_string("A fatal error stopped the system.", 50, 160, 0xFFFFFFFF, 1);
+    draw_string("Reason for the halt:", 50, 190, 0xFFFFFFFF, 1);
     
     draw_string(err_msg, 50, 220, 0xFFFFFF00, 2); // Il messaggio di errore in Giallo
     
-    draw_string("Sistema arrestato per prevenire corruzione dei dati.", 50, 280, 0xFFFFFFFF, 1);
-    draw_string("Riavviare fisicamente la macchina.", 50, 300, 0xFFFFFFFF, 1);
+    draw_string("System halted to prevent data corruption.", 50, 280, 0xFFFFFFFF, 1);
+    draw_string("Restart the machine by hand.", 50, 300, 0xFFFFFFFF, 1);
 
     swap_buffers();
 
@@ -6717,53 +3948,115 @@ void kernel_panic(const char* err_msg) {
 // Il parametro 'cs' ci viene passato direttamente dall'Assembly
 
 void panic_generic(uint32_t cs) { 
-    if ((cs & 3) == 3) terminate_faulting_app("ERRORE APP: Eccezione Hardware. Terminata.");
-    else kernel_panic("Eccezione Hardware Non Gestita nel Kernel"); 
+    if ((cs & 3) == 3) terminate_faulting_app("APP ERROR: hardware exception. Terminated.");
+    else kernel_panic("Unhandled hardware exception in the kernel"); 
 }
 
 void panic_divzero(uint32_t cs) { 
     // L'operatore bitwise '& 3' isola gli ultimi 2 bit del registro CS
-    if ((cs & 3) == 3) terminate_faulting_app("ERRORE APP: Divisione per Zero! Processo terminato.");
-    else kernel_panic("Interrupt 0x00: Divisione per Zero nel Kernel!"); 
+    if ((cs & 3) == 3) terminate_faulting_app("APP ERROR: division by zero! Process terminated.");
+    else kernel_panic("Interrupt 0x00: division by zero in the kernel!"); 
 }
 
-void panic_gpf(uint32_t cs) { 
-    if ((cs & 3) == 3) terminate_faulting_app("ERRORE APP: Violazione di Memoria (GPF)! Terminata.");
-    else kernel_panic("Interrupt 0x0D: General Protection Fault nel Kernel!"); 
+void panic_gpf(uint32_t cs, uint32_t eip, uint32_t err, uint32_t* frame) { 
+    if ((cs & 3) == 3) terminate_faulting_app("APP ERROR: memory violation (GPF)! Terminated.");
+    else {
+        // where, in the log (and so on the serial port): i686-elf-nm -n myos.bin
+        char m[96] = "GPF in the kernel at EIP 0x", n[12];
+        static const char hex[] = "0123456789ABCDEF";
+        int k = 0;
+        while (m[k]) k++;
+        for (int i = 7; i >= 0; i--) m[k++] = hex[(eip >> (i * 4)) & 15];
+        m[k] = '\0';
+        const char* e = ", error code ";
+        while (*e) m[k++] = *e++;
+        itoa(err, n);
+        for (char* c = n; *c; c++) m[k++] = *c;
+        m[k] = '\0';
+        print_term(m);
+        // the words above the fault's own frame (err, eip, cs, eflags): when
+        // the fault is on an iret, the frame it was returning with
+        {
+            char w[160] = "GPF stack:";
+            int q = 0;
+            while (w[q]) q++;
+            for (int i = 4; i < 12; i++) {
+                w[q++] = ' ';
+                for (int b = 7; b >= 0; b--) w[q++] = hex[(frame[i] >> (b * 4)) & 15];
+            }
+            const char* t = ", cpu ";
+            while (*t) w[q++] = *t++;
+            itoa((uint32_t)smp_index(), n);
+            for (char* c = n; *c; c++) w[q++] = *c;
+            t = ", pid ";
+            while (*t) w[q++] = *t++;
+            itoa((uint32_t)current_pid, n);
+            for (char* c = n; *c; c++) w[q++] = *c;
+            w[q] = '\0';
+            print_term(w);
+            // the user segments as the GDT holds them now, and where this
+            // processor's GDTR points
+            struct { uint16_t lim; uint32_t base; } __attribute__((packed)) g;
+            asm volatile("sgdt %0" : "=m"(g));
+            const uint32_t* gw = (const uint32_t*)g.base;
+            uint32_t vals[6] = { g.base, g.lim, gw[6], gw[7], gw[8], gw[9] };
+            char z[120] = "GDT base, limit, entry 3, entry 4:";
+            q = 0;
+            while (z[q]) q++;
+            for (int i = 0; i < 6; i++) {
+                z[q++] = ' ';
+                for (int b = 7; b >= 0; b--) z[q++] = hex[(vals[i] >> (b * 4)) & 15];
+            }
+            z[q] = '\0';
+            print_term(z);
+        }
+        kernel_panic("Interrupt 0x0D: general protection fault in the kernel!");
+    }
 }
 
 // ==========================================
 // GESTORE DEL PAGE FAULT (Interrupt 14)
 // ==========================================
+static uint32_t fault_eip = 0;          // the faulting instruction (pagefault_entry)
 void panic_pagefault(uint32_t cs) { 
     uint32_t cr2_val;
     asm volatile("mov %%cr2, %0" : "=r" (cr2_val));
     
     // IL CUORE DEL DEMAND PAGING
-    if (cr2_val >= 0x40000000 && cr2_val < 0x40400000) {
-        
-        // Chiediamo alla CPU quale "Mappa" è correntemente in uso
-        // Smascheriamo gli ultimi bit per avere l'indirizzo fisico puro
-        uint32_t active_pt_addr = page_directory[256] & 0xFFFFF000;
-        
+    // Solo sotto la finestra delle superfici: li' le pagine le mette il
+    // kernel quando crea una superficie, e un accesso a un posto vuoto e'
+    // un errore dell'app, non memoria da regalarle
+    if (cr2_val >= USER_BASE && cr2_val < USER_STACK_TOP) {
+
+        // La tabella delle pagine di quella zona da 4 MB, nello spazio montato
+        // in questo momento. Se manca la si crea: le tabelle nascono qui, al
+        // primo accesso, come le pagine.
+        uint32_t* active_pt = 0;
+        if (user_space_pid > 0)
+            active_pt = user_space_table(user_space_pid, (cr2_val - USER_BASE) >> 22, 1);
+
+        // The page is already there: another processor put it in (the
+        // process was mounted there too), or this directory lacked the
+        // table, which user_space_table has just hooked in. Nothing to add.
+        if (active_pt != 0 && (active_pt[((cr2_val - USER_BASE) >> 12) & 1023] & 0x01)) {
+            asm volatile("invlpg (%0)" :: "r" (cr2_val) : "memory");
+            return;
+        }
+
         // Se c'è una mappa montata, cuciamo la RAM su quella
-        if (active_pt_addr != 0) {
+        if (active_pt != 0) {
             uint32_t physical_frame = pfa_alloc_frame();
             if (physical_frame == 0) {
-                terminate_faulting_app("ERRORE OOM: Memoria RAM Fisica esaurita!");
+                terminate_faulting_app("OOM ERROR: out of physical RAM!");
                 return;
             }
 
-            uint8_t* frame_ptr = (uint8_t*)physical_frame;
+            uint8_t* frame_ptr = (uint8_t*)kmap(physical_frame, KMAP_FAULT);
             for(int i = 0; i < 4096; i++) {
                 frame_ptr[i] = 0;
             }
             
-            uint32_t pt_index = (cr2_val - 0x40000000) / 4096;
-            
-            // Usiamo direttamente il puntatore hardware
-            uint32_t* active_pt = (uint32_t*)active_pt_addr;
-            active_pt[pt_index] = physical_frame | 0x07;
+            active_pt[((cr2_val - USER_BASE) >> 12) & 1023] = physical_frame | 0x07;
             
             asm volatile("invlpg (%0)" :: "r" (cr2_val) : "memory");
             return; 
@@ -6772,18 +4065,36 @@ void panic_pagefault(uint32_t cs) {
 
     // Se arriviamo qui, il Page Fault non era previsto...
     if ((cs & 3) == 3) {
-        char msg[100] = "ERRORE APP: Violazione di Memoria a: ";
+        char msg[160] = "APP ERROR: memory violation at: ";
         char num[32]; itoa(cr2_val, num);
         int i = 0; while(msg[i]) i++;
-        int j = 0; while(num[j]) msg[i++] = num[j++]; msg[i] = '\0';
+        int j = 0; while(num[j]) msg[i++] = num[j++];
+        // Who, where in its code, and on which processor
+        const char* more[3] = { " (", PROC(current_pid).name, ", code at " };
+        for (int m = 0; m < 3; m++) for (j = 0; more[m][j] && i < 120; j++) msg[i++] = more[m][j];
+        static const char hx[] = "0123456789ABCDEF";
+        for (int sh = 28; sh >= 0; sh -= 4) msg[i++] = hx[(fault_eip >> sh) & 15];
+        msg[i++] = ','; msg[i++] = ' '; msg[i++] = 'C'; msg[i++] = 'P'; msg[i++] = 'U'; msg[i++] = ' ';
+        msg[i++] = (char)('0' + this_cpu); msg[i++] = ')';
+        msg[i] = '\0';
         terminate_faulting_app(msg);
     } else {
-        char msg[100] = "KERNEL PANIC: Page Fault all'indirizzo: ";
+        char msg[100] = "KERNEL PANIC: page fault at address: ";
         char num[32]; itoa(cr2_val, num);
         int i = 0; while(msg[i]) i++;
         int j = 0; while(num[j]) msg[i++] = num[j++]; msg[i] = '\0';
         kernel_panic(msg); 
     }
+}
+
+// The NMI (vector 2): another processor's kernel panic (system_halting),
+// and then this one stops; otherwise a hardware NMI (a memory error), as
+// before: the generic exception
+volatile int system_halting = 0;
+__attribute__((naked)) void isr_nmi() {
+    asm volatile("cmpl $0, system_halting \n jne 1f \n"
+                 "mov 4(%esp), %eax \n push %eax \n call panic_generic \n"
+                 "1: cli \n hlt \n jmp 1b");
 }
 
 // --- Leggono il CS dallo Stack della CPU ---
@@ -6793,21 +4104,44 @@ void panic_pagefault(uint32_t cs) {
 __attribute__((naked)) void isr_generic() { 
     asm volatile("mov 4(%esp), %eax \n push %eax \n call panic_generic"); 
 }
+// The exceptions that push an error code (8 double fault, 10 invalid TSS,
+// 11 segment not present, 12 stack fault, 17 alignment check): there the
+// CS is 8 bytes up, not 4. Before, they shared isr_generic and read the
+// EIP as if it were the CS.
+__attribute__((naked)) void isr_generic_err() {
+    asm volatile("mov 8(%esp), %eax \n push %eax \n call panic_generic");
+}
 __attribute__((naked)) void isr0_divzero() { 
     asm volatile("mov 4(%esp), %eax \n push %eax \n call panic_divzero"); 
 }
+// panic_gpf(cs, eip, error code): the CPU pushed the error code, EIP, CS
 __attribute__((naked)) void isr13_gpf() { 
-    asm volatile("mov 8(%esp), %eax \n push %eax \n call panic_gpf"); 
+    asm volatile("mov %esp, %edx \n mov 8(%esp), %eax \n mov 4(%esp), %ebx \n mov 0(%esp), %ecx \n"
+                 "push %edx \n push %ecx \n push %ebx \n push %eax \n call panic_gpf"); 
 }
+// The page fault with the kernel lock: taken on the way in, let go on the
+// way back to an app (see PROCESSORS)
+void pagefault_entry(uint32_t* cs_slot) {
+    uint32_t cs = *cs_slot;
+    k_take();
+    fault_eip = cs_slot[-1];
+    panic_pagefault(cs);
+    if ((cs & 3) == 3) {
+        if (process_dead(current_pid)) app_wait_for_end();
+        asm volatile("cli");
+        k_drop();
+    }
+}
+
 __attribute__((naked)) void isr14_pfault() { 
     asm volatile(
         "pushal \n"               // 1. Salva tutti i registri per non corrompere l'App
         
         // 2. Troviamo il CS: 32 byte (pushal) + 4 byte (Error Code) + 4 byte (EIP) = Offset 40
-        "mov 40(%esp), %eax \n"   
-        "push %eax \n"            // 3. Passa il CS come argomento alla funzione C
+        "lea 40(%esp), %eax \n"   
+        "push %eax \n"            // 3. Where the CS is (the EIP just below), to the C function
         
-        "call panic_pagefault \n" // 4. Esegui la magia del Demand Paging
+        "call pagefault_entry \n" // 4. Esegui la magia del Demand Paging
         
         "add $4, %esp \n"         // 5. Rimuovi l'argomento (CS) dallo Stack
         "popal \n"                // 6. Ripristina intatti i registri dell'App
@@ -6839,157 +4173,291 @@ struct idt_ptr idtp;
 struct interrupt_frame; 
 
 
-
-
 // --- IL BATTITO CARDIACO E LO SCHEDULER (Interrupt 32) ---
 volatile uint32_t current_esp;
 
-volatile char last_key_pressed = 0;
 
-// Il Direttore d'Orchestra: sceglie chi deve suonare ora
-void schedule() {
+// THE FPU STATE OF EVERY PROCESS. The x87 registers (the numbers with a
+// decimal point: the calculator, the SVG drawing) belong to the process
+// that is running: at every switch they are saved (fnsave, 108 bytes) for
+// the one leaving and loaded (frstor) for the one coming in. Without this,
+// two programs doing maths at the same time would mix their numbers.
+// (One more per processor: its idle loop.)
+
+// A just-initialised FPU, written by hand (fninit would wipe the FPU of
+// whoever is running): control word 0x037F (every exception masked, 64-bit
+// precision), every register empty (tag word 0xFFFF)
+static void fpu_state_clean(int pid) {
+    for (int i = 0; i < 108; i++) PROC(pid).fpu[i] = 0;
+    PROC(pid).fpu[0] = 0x7F; PROC(pid).fpu[1] = 0x03;
+    PROC(pid).fpu[8] = 0xFF; PROC(pid).fpu[9] = 0xFF;
+}
+
+// The kernel's main loop sleeping (hlt) because it had nothing to do: the
+// ticks that find it so are idle time (top)
+volatile int kernel_idle = 0;
+uint32_t idle_ticks = 0;
+
+// The profiler (syscall 81, command prof): while prof_pid runs, each timer
+// tick notes where it was (its user-mode eip; 1 if it was inside the kernel,
+// in a syscall). Many samples show where a program spends its time.
+#define PROF_MAX 4096
+static uint32_t prof_eip[PROF_MAX];
+static int prof_n = 0, prof_pid = 0;
+
+static void schedule_switch(int yield);
+static void app_wait_for_end(void);
+
+// Can processor me run process p now? Alive, not asleep or stopped, not
+// running on another processor; the kernel's main loop (pid 0) only on the
+// first. One that must stop and is in user mode stops here, at a safe point.
+static int runnable_on(int p, int me) {
+    process_t* q = &PROC(p);
+    if (!q->active || q->starting || q->waiting_for_input > 0 || q->stopped) return 0;
+    if (q->on_cpu && q->on_cpu != me + 1) return 0;
+    if (p == 0) return me == 0;
+    if (q->stop_pending && (((regs_t*)q->esp)->cs & 3) == 3) { do_stop(p); return 0; }
+    return 1;
+}
+
+// Is some process waiting for a processor? (none running it)
+static int work_waiting(void) {
+    for (int p = 1; p < proc_n; p++) {
+        process_t* q = &PROC(p);
+        if (q->active && !q->starting && !q->waiting_for_input && !q->stopped && !q->on_cpu) return 1;
+    }
+    return 0;
+}
+
+// A processor asleep in its idle loop (or the first, in kernel_rest) is
+// woken with an IPI when there is work it could take: otherwise it would
+// notice only at its next timer tick, 10 ms later
+static void cpus_wake_idle(void) {
+    if (!work_waiting()) return;
+    for (int c = 0; c < CPU_MAX; c++) {
+        if (c == this_cpu || !cpus_k[c].online || !cpus_k[c].halted) continue;
+        cpus_k[c].halted = 0;
+        smp_ipi(c, IPI_VECTOR);
+        return;                                  // one is enough: it takes it
+    }
+}
+
+// What a processor does when it is asked (IPI_VECTOR), also while it spins
+// waiting for the lock: the holder may be waiting for its answer
+static void cpu_service(cpu_t* c) {
+    if (c->flush) {
+        asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+        c->flush = 0;
+    }
+}
+
+// Pages of an app's memory went away (or changed): every other processor
+// flushes its TLB, which may still remember them, before they are reused.
+// The caller holds the lock and has flushed its own.
+static void tlb_shootdown(void) {
+    if (cpus_up <= 1) return;
+    for (int c = 0; c < CPU_MAX; c++) {
+        if (c == this_cpu || !cpus_k[c].online) continue;
+        cpus_k[c].flush = 1;
+        smp_ipi(c, IPI_VECTOR);
+    }
+    for (int c = 0; c < CPU_MAX; c++) {
+        if (c == this_cpu || !cpus_k[c].online) continue;
+        for (uint32_t n = 0; cpus_k[c].flush && n < 50000000u; n++) asm volatile("pause");
+        if (cpus_k[c].flush) { cpus_k[c].flush = 0; print_term("CPU: a processor did not answer a TLB flush"); }
+    }
+}
+
+// Process pid is being closed: if another processor is running it, an IPI
+// brings that processor into the kernel (it answers the flush at once,
+// then waits for the lock, and once it has it switches to someone else:
+// kick). From then on it does not touch the process's pages.
+static void cpu_kick_process(int pid) {
+    int c = PROC(pid).on_cpu - 1;
+    if (c < 0 || c == this_cpu) return;
+    cpus_k[c].kick = 1;
+    cpus_k[c].flush = 1;
+    smp_ipi(c, IPI_VECTOR);
+    for (uint32_t n = 0; cpus_k[c].flush && n < 50000000u; n++) asm volatile("pause");
+    cpus_k[c].flush = 0;
+}
+
+// The way out of the kernel towards an interrupted frame: back to an app
+// (ring 3) means letting the lock go, unless the app was closed meanwhile
+// (by another processor, while this one waited for the lock): then there
+// is nothing to go back to. Interrupts off: see k_drop.
+static void k_exit_to(regs_t* r) {
+    if ((r->cs & 3) != 3) return;
+    if (process_dead(current_pid)) app_wait_for_end();
+    asm volatile("cli");
+    k_drop();
+}
+
+// The same for the entries that switch stacks. The stack to go on with is
+// read while the lock is still held: right after k_drop another processor
+// may take it and change current_esp.
+static uint32_t k_leave(uint32_t esp) {
+    k_exit_to((regs_t*)esp);
+    return esp;
+}
+
+// The PIT (100 times a second, first processor only): the time goes on,
+// whoever was running is charged one tick, and the next process gets the
+// CPU. The time moves before taking the lock: a processor holding it may
+// be waiting for the time to pass.
+uint32_t timer_entry(uint32_t esp) {
     system_ticks++;
-    
-    // --- MOTORE DEL LAMPEGGIO CURSORE ---
-    blink_counter++;
-    if (blink_counter >= 100) blink_counter = 0; // Si resetta ogni secondo
-
-    // Motore di animazione legato all'orologio hardware (100 FPS)
-    if (anim_active) {
-        // Calcoliamo quanti fotogrammi sono passati dall'inizio
-        int elapsed = anim_frames_total - anim_frames_left + 1;
-        
-        // INTERPOLAZIONE LINEARE: Posizione = Partenza + ((Distanza * Tempo_Trascorso) / Tempo_Totale)
-        // Moltiplicando prima di dividere, non perdiamo MAI un singolo pixel di precisione
-        anim_x = anim_start_x + ((anim_target_x - anim_start_x) * elapsed) / anim_frames_total;
-        anim_y = anim_start_y + ((anim_target_y - anim_start_y) * elapsed) / anim_frames_total;
-        anim_w = anim_start_w + ((anim_target_w - anim_start_w) * elapsed) / anim_frames_total;
-        anim_h = anim_start_h + ((anim_target_h - anim_start_h) * elapsed) / anim_frames_total;
-        
-        anim_frames_left--;
-        
-        if (anim_frames_left <= 0 || anim_w <= 0 || anim_h <= 0) anim_active = 0;
-        
-        refresh_requested = 1; // Forza il ridisegno del desktop a 100 Frame al Secondo
-    } 
-    // Il ritmo veloce serve solo alle particelle dei vassoi, che esistono
-    // unicamente sulle finestre a dimensione normale. Se non ce n'e' nessuna
-    // visibile si torna al ritmo di riposo, che basta al cursore di testo.
-    else {
-        int want_fast = 1;   // il vassoio della taskbar e' sempre animato
-        for (int i = 0; i < MAX_WINDOWS; i++) {
-            if (!windows[i].active || windows[i].is_minimized) continue;
-            if (windows[i].is_maximized) continue;
-            if (windows[i].type == WIN_TYPE_TERMINAL) continue;
-            if (windows[i].type == WIN_TYPE_START_MENU) continue;
-            if (windows[i].type == WIN_TYPE_APP_MENU) continue;
-            want_fast = 1;
-            break;
-        }
-        if (system_ticks % (want_fast ? 6 : 50) == 0) refresh_requested = 1;
+    k_take();
+    current_esp = esp;
+    PROC(current_pid).cpu_ticks++;
+    if (current_pid == 0 && kernel_idle) idle_ticks++;
+    if (prof_pid && current_pid == prof_pid && prof_n < PROF_MAX) {
+        regs_t* r = (regs_t*)current_esp;
+        prof_eip[prof_n++] = r->eip;             // in the kernel too (below 0x40000000)
     }
+    schedule_switch(0);
+    outb(0x20, 0x20);                            // the PIC's EOI
+    return k_leave(current_esp);
+}
 
-        // --- ANIMAZIONE DELLA TASKBAR FLUTTUANTE, LARGHEZZA DINAMICA E MENU ---
-    int anim_tb_changed = 0;
-    
-    // A. Animazione Verticale
-    if (taskbar_y_offset != taskbar_target_offset) {
-        if (taskbar_y_offset < taskbar_target_offset) taskbar_y_offset++;
-        else taskbar_y_offset--;
-        anim_tb_changed = 1;
+// The APIC timer of the other processors (100 times a second): the same,
+// without the time (the first processor counts it)
+uint32_t ap_timer_entry(uint32_t esp) {
+    k_take();
+    current_esp = esp;
+    PROC(current_pid).cpu_ticks++;
+    cpus_k[this_cpu].ticks++;
+    if (current_pid >= proc_n) cpus_k[this_cpu].idle_ticks++;
+    if (prof_pid && current_pid == prof_pid && prof_n < PROF_MAX)
+        prof_eip[prof_n++] = ((regs_t*)current_esp)->eip;
+    schedule_switch(0);
+    smp_eoi();
+    return k_leave(current_esp);
+}
+
+// int 0x81 (ring 0 only): whoever is in the kernel gives up the rest of its
+// turn; the next process runs at once, the time does not move
+uint32_t yield_entry(uint32_t esp) {
+    k_take();
+    current_esp = esp;
+    schedule_switch(1);
+    return k_leave(current_esp);
+}
+
+// IPI_VECTOR: a TLB flush, a kick (leave the process: it was closed), or
+// just a wake up. Without the lock, unless there is a kick.
+uint32_t ipi_entry(uint32_t esp) {
+    cpu_t* c = &cpus_k[smp_index()];
+    cpu_service(c);
+    smp_eoi();
+    if (c->kick && (((regs_t*)esp)->cs & 3) == 3) {
+        k_take();
+        current_esp = esp;
+        schedule_switch(0);
+        return k_leave(current_esp);
     }
+    return esp;
+}
 
-    // B. Animazione Orizzontale (Espansione/Compressione fluida e rapida)
-    if (taskbar_w != taskbar_target_w) {
-        if (taskbar_w < taskbar_target_w) {
-            taskbar_w += 16; // Passo di espansione
-            if (taskbar_w > taskbar_target_w) taskbar_w = taskbar_target_w;
-        } else {
-            taskbar_w -= 16; // Passo di compressione
-            if (taskbar_w < taskbar_target_w) taskbar_w = taskbar_target_w;
-        }
-        anim_tb_changed = 1;
-    }
-
-    if (anim_tb_changed) {
-        refresh_requested = 1; // Ridisegna in modo fluido
-        
-        // Sincronizzazione Magnetica: Spostiamo i Menu aperti insieme alla barra (sia Y che X dinamica!)
-        int start_menu_y = -1;
-        int start_menu_x = -1;
-        for (int m = 0; m < MAX_WINDOWS; m++) {
-            if (windows[m].active && windows[m].type == WIN_TYPE_START_MENU) {
-                windows[m].y = taskbar_panel_top() - windows[m].h;
-                // Il Menu resta incollato al pulsante Start che si sposta con la barra centrata
-                windows[m].x = ((fb_width - taskbar_w) / 2) + 7; 
-                start_menu_y = windows[m].y;
-                start_menu_x = windows[m].x;
-            }
-        }
-        if (start_menu_y != -1) {
-            for (int m = 0; m < MAX_WINDOWS; m++) {
-                if (windows[m].active && windows[m].type == WIN_TYPE_APP_MENU) {
-                    windows[m].y = start_menu_y; 
-                    windows[m].x = start_menu_x + 160; // Il sottomenu segue a destra del menu Start
-                }
-            }
-        }
-    }
-
+// Il Direttore d'Orchestra: sceglie chi deve suonare ora (on the processor
+// holding the lock). The first processor goes round all the processes,
+// the kernel's main loop among them, as always; the others go round the
+// apps, and with nothing to run go to their idle loop.
+static void schedule_switch(int yield) {
+    int me = this_cpu;
+    cpu_t* c = &cpus_k[me];
+    int leaving = current_pid;
+    c->kick = 0;
 
     // Salviamo l'ESP nel processo che stiamo mettendo in pausa
-    process_table[current_pid].esp = current_esp;
+    PROC(leaving).esp = current_esp;
 
-    // Cerchiamo il prossimo processo (Round Robin)
-    do {
-        current_pid++;
-        if (current_pid >= MAX_PROCESSES) current_pid = 0;
-        
-    
-    
-    // Saltiamo non solo i processi inattivi, ma ANCHE quelli che stanno dormendo in attesa di input/eventi
-    } while (process_table[current_pid].active == 0 || process_table[current_pid].waiting_for_input > 0);
+    // Le app in attesa con scadenza (syscall 26) si risvegliano qui. Il ciclo
+    // qui sotto salta chi dorme: da sole non avrebbero mai la CPU per
+    // accorgersi che il tempo e' passato.
+    for (int wp = 0; wp < proc_n; wp++) {
+        if (PROC(wp).active && PROC(wp).waiting_for_input == 2 &&
+            PROC(wp).wake_tick != 0 &&
+            (int32_t)(system_ticks - PROC(wp).wake_tick) >= 0) {
+            PROC(wp).waiting_for_input = 0;
+            PROC(wp).wake_tick = 0;
+        }
+    }
+
+    // Round robin
+    int next = -1;
+    if (me == 0) {
+        int p = leaving;
+        for (int k = 0; k < proc_n; k++) {
+            p = (p + 1) % proc_n;
+            if (runnable_on(p, 0)) { next = p; break; }
+        }
+        if (next < 0) next = 0;                  // the main loop is always there
+    } else {
+        int p = c->last;
+        for (int k = 0; k < proc_n - 1; k++) {
+            p = p % (proc_n - 1) + 1;            // 1 .. proc_n - 1
+            if (runnable_on(p, me)) { next = p; break; }
+        }
+        if (next < 0) next = PID_IDLE + me;      // its idle loop
+        else c->last = next;
+    }
+
+    // The FPU follows the process; so does the processor
+    if (next != leaving) {
+        asm volatile("fnsave %0" : "=m"(PROC(leaving).fpu));
+        asm volatile("frstor %0" : : "m"(PROC(next).fpu));
+        PROC(leaving).on_cpu = 0;
+        PROC(next).on_cpu = me + 1;
+    }
+    current_pid = next;
 
     // Carichiamo l'ESP del nuovo processo
-    current_esp = process_table[current_pid].esp;
+    current_esp = PROC(current_pid).esp;
 
     // TSS: Diciamo alla CPU dove si trova lo Stack di emergenza di QUESTO specifico processo
-    tss_entry.esp0 = process_table[current_pid].stack_base + 4096;
+    ((struct tss_entry_struct*)cur_tss)->esp0 = PROC(current_pid).stack_base + PROC_STACK_SIZE;
 
-    // RIMAPPATURA DELLA MEMORIA VIRTUALE
-    if (current_pid > 0) {
-        // Colleghiamo l'indirizzo Virtuale alla Tabella PRIVATA dell'App
-        page_directory[256] = ((uint32_t)process_table[current_pid].page_table) | 0x07; 
-    } else {
-        // Se è il Kernel a girare, stacchiamo la memoria delle App
-        page_directory[256] = 0; 
+    // RIMAPPATURA DELLA MEMORIA VIRTUALE: lo spazio dell'app che entra (per il
+    // kernel, pid 0, la zona delle app resta vuota). Svuota anche il TLB.
+    user_space_mount(current_pid);
+
+    // Going back to user mode: a signal with a handler starts it now (its
+    // memory and FPU are loaded)
+    if (current_pid > 0 && current_pid < proc_n) {
+        regs_t* r = (regs_t*)current_esp;
+        if ((r->cs & 3) == 3 && signals_ready(current_pid)) signals_deliver(current_pid, r);
     }
-    // Flush TLB (Diciamo al processore di aggiornare la mappa della memoria)
-    asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
+
+    // A yield on another processor that finds nobody else: it goes back to
+    // the same code in the kernel, which is probably waiting for something
+    // (a pipe, a child, the disk...). The lock is let go for a moment, or
+    // the first processor, which may be the one to bring it, could never
+    // come in.
+    // (current_esp is a global of whoever holds the lock: kept aside)
+    if (yield && me != 0 && next == leaving && cpus_up > 1) {
+        uint32_t keep = current_esp;
+        k_drop();
+        for (int n = 0; n < 2000 && !klock; n++) { cpu_service(c); asm volatile("pause"); }
+        k_take();
+        current_esp = keep;
+        if (process_dead(current_pid)) schedule_switch(0);
+    }
 }
 
-// L'Interrupt Handler Naked: Scambia fisicamente TUTTI i registri
-__attribute__((naked)) void isr32_timer() {
-    asm volatile(
-        "pushal \n"                // Salva i registri generali
-        "push %ds \n"              // Salva i segmenti dati
-        "push %es \n"
-        "push %fs \n"
-        "push %gs \n"
-        "mov %esp, current_esp \n" // Salva lo stato attuale
-        "call schedule \n"         // Cambia il processo
-        "mov current_esp, %esp \n" // Carica il nuovo stato
-        "mov $0x20, %al \n"
-        "out %al, $0x20 \n"        // Conferma al PIC
-        "pop %gs \n"               // Ripristina i segmenti!
-        "pop %fs \n"
-        "pop %es \n"
-        "pop %ds \n"
-        "popal \n"                 // Ripristina i registri generali
-        "iret \n"                  
-    );
-}
-
+// The entries of the timer, the yield, the APIC timer and the IPI: the
+// registers onto the interrupted stack (regs_t), then the C function, which
+// returns the stack to go on with (another process's, after a switch)
+#define SWITCH_STUB(name, fn) \
+    __attribute__((naked)) void name() { \
+        asm volatile("pushal \n push %ds \n push %es \n push %fs \n push %gs \n" \
+                     "push %esp \n call " #fn " \n mov %eax, %esp \n" \
+                     "pop %gs \n pop %fs \n pop %es \n pop %ds \n popal \n iret"); \
+    }
+SWITCH_STUB(isr32_timer, timer_entry)
+SWITCH_STUB(isr129_yield, yield_entry)
+SWITCH_STUB(isr_ap_timer, ap_timer_entry)
+SWITCH_STUB(isr_ipi, ipi_entry)
 
 // ============================================================================
 // IL ROBOTTINO COME PERMESSO DI ACCESSO ALL'INTELLIGENZA ARTIFICIALE
@@ -7038,7 +4506,7 @@ void net_poll(void);
 static const uint8_t net_gw_ip[4];
 
 static int robot_state = ROBOT_PRONTO;
-static int robot_win   = -1;   // finestra che ha la richiesta in corso
+static int robot_pid   = 0;    // l'app che ha la richiesta in corso
 static int robot_area  = 1;    // area di testo in cui scrivere la risposta
 static int robot_phase = 0;    // 1 = connessione, 2 = risposta in arrivo
 static int robot_parsed = 0;   // byte del flusso gia' esaminati
@@ -7049,40 +4517,68 @@ static int  robot_req_len = 0;
 static uint32_t robot_t0 = 0;      // inizio della connessione
 static uint32_t robot_last = 0;    // ultimo byte ricevuto
 
-// Scrive in coda a un'area di testo di una finestra, come fa la syscall 22
-static void ta_append_win(int win_id, int idx, const char* s) {
-    if (win_id < 0 || win_id >= MAX_WINDOWS || idx < 0 || idx >= TA_MAX) return;
-    textarea_t* ta = &windows[win_id].ta[idx];
-    if (!ta->buf) ta_alloc(ta);
-    if (!ta->buf) return;
-    ta_append_text(ta, s);                // UTF-8 (anche da Ollama) -> Latin-1
-    ta->buf[ta->len] = '\0';
-    ta->cursor = ta->len;
-    ta->scroll = 1 << 20;      // il disegno la riporta all'ultima pagina
-    ta->version++;
-    refresh_requested = 1;
+// ----------------------------------------------------------------------------
+// La mascotte vive nel desktop: e' lui a dire su quale app si trova (syscall
+// 41), e il permesso si controlla sul pid. La risposta si mette da parte qui,
+// l'app riceve un messaggio ROBOT_TEXT e la ritira con la syscall 42, poi la
+// accoda nella sua area di testo.
+// ----------------------------------------------------------------------------
+#define ROBOT_TEXT  108          // kernel -> app: c'e' testo da ritirare; data[1] = area
+#define ROBOT_STATE 109          // kernel -> app: la richiesta e' finita
+static int robot_host_pid = 0;   // l'app che ha la mascotte, per il desktop come app
+static char robot_out[4096];     // risposta in attesa di essere ritirata
+static int  robot_out_len = 0;
+static int  robot_out_pid = 0;   // di chi e': la richiesta puo' finire prima del ritiro
+
+// Il permesso: il robottino deve abitare proprio su questa app
+// (since 04-12-2026 there can be many robots, each on an app: the desktop
+// marks each host with syscall 85; 41 still names a single one)
+static int robot_permesso(int pid) {
+    if (pid <= 0) return 0;
+    if (robot_host_pid == pid) return 1;
+    return pid < proc_n && PROC(pid).active && PROC(pid).robot_ok;
 }
 
-// Il permesso: il robottino deve abitare proprio su questa finestra
-static int robot_permesso(int win_id) {
-    return (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].active &&
-            mascot_host == win_id);
+// Il pid dell'app che ha fatto la richiesta in corso, 0 se nessuna
+static int robot_app_pid(void) {
+    int pid = robot_pid;
+    return (pid > 0 && pid < proc_n && PROC(pid).active) ? pid : 0;
 }
 
 // Sveglia l'applicazione che aspetta: serve quando la richiesta finisce,
-// perche' la scritta "Sta pensando..." la disegna lei e va aggiornata.
+// perche' la scritta "Thinking..." la disegna lei e va aggiornata. Col
+// L'app dorme aspettando un messaggio: le se ne manda uno.
 static void robot_wake_app(void) {
-    if (robot_win < 0 || robot_win >= MAX_WINDOWS) return;
-    int pid = windows[robot_win].owner_pid;
-    if (pid > 0 && pid < MAX_PROCESSES && process_table[pid].active &&
-        process_table[pid].waiting_for_input == 2)
-        process_table[pid].waiting_for_input = 0;
+    int pid = robot_app_pid();
+    if (!pid) return;
+    msg_t m;
+    m.type = ROBOT_STATE;
+    msg_send(0, pid, &m);
+}
+
+// Un pezzo di risposta: da parte per l'app, che lo ritira con la syscall 42
+static void robot_emit(const char* s) {
+    int pid = robot_app_pid();
+    if (!pid) return;
+    if (robot_out_pid != pid) robot_out_len = 0;   // avanzi di un'altra app
+    robot_out_pid = pid;
+    int was_empty = (robot_out_len == 0);
+    for (int i = 0; s[i] && robot_out_len < (int)sizeof(robot_out) - 1; i++)
+        robot_out[robot_out_len++] = s[i];
+    robot_out[robot_out_len] = '\0';
+    // Un solo avviso finche' l'app non ritira: la sua casella non si riempie
+    if (was_empty) {
+        msg_t m;
+        m.type = ROBOT_TEXT;
+        m.data[1] = (uint32_t)robot_area;
+        msg_send(0, pid, &m);
+    }
 }
 
 static void robot_reset(void) {
     robot_wake_app();
     robot_state = ROBOT_PRONTO;
-    robot_win = -1;
+    robot_pid = 0;
     robot_phase = 0;
     robot_parsed = 0;
     robot_first_line = 1;
@@ -7107,10 +4603,7 @@ static void robot_build_request(const char* prompt) {
         else if (c == '\n') { body[b++] = '\\'; body[b++] = 'n';  }
         else if (c == '\t') { body[b++] = '\\'; body[b++] = 't';  }
         else if (c >= 32 && c < 127) body[b++] = (char)c;
-        else if (c >= 0xA0) {              // Latin-1 -> UTF-8, come vuole il JSON
-            body[b++] = (char)(0xC0 | (c >> 6));
-            body[b++] = (char)(0x80 | (c & 0x3F));
-        }
+        else if (c >= 0xA0) b += latin9_to_utf8(c, body + b);   // Latin-9 -> UTF-8, as JSON wants
         else body[b++] = ' ';              // caratteri di controllo: uno spazio
     }
     for (int i = 0; p2[i]; i++) body[b++] = p2[i];
@@ -7158,8 +4651,8 @@ static int robot_line(const char* s, int len) {
                 else if (e == 't') c = ' ';
                 else if (e == 'r') { j++; continue; }
                 else if (e == 'u' && j + 4 < len) {
-                    // \uXXXX: lo si riscrive in UTF-8, e ta_append_win lo
-                    // convertira' in Latin-1 insieme a tutto il resto
+                    // \uXXXX: written again in UTF-8; the app's library
+                    // converts it to Latin-9 with everything else
                     uint32_t cp = 0;
                     for (int h = 1; h <= 4; h++) {
                         char x = s[j + h];
@@ -7185,7 +4678,7 @@ static int robot_line(const char* s, int len) {
             j++;
         }
         out[o] = '\0';
-        if (o > 0) ta_append_win(robot_win, robot_area, out);
+        if (o > 0) robot_emit(out);
         i = j;
     }
 
@@ -7222,13 +4715,13 @@ static int robot_consume(void) {
                 if (d[robot_parsed + i] == '2' && d[robot_parsed + i + 1] == '0' &&
                     d[robot_parsed + i + 2] == '0') { ok = 1; break; }
             if (!ok) {
-                ta_append_win(robot_win, robot_area, "[Ollama ha risposto: ");
+                robot_emit("[Ollama answered: ");
                 char tmp[128];
                 int t = 0;
                 for (int i = 0; i < len && t < 120; i++) tmp[t++] = d[robot_parsed + i];
                 tmp[t] = '\0';
-                ta_append_win(robot_win, robot_area, tmp);
-                ta_append_win(robot_win, robot_area, "]");
+                robot_emit(tmp);
+                robot_emit("]");
                 done = 1;
             }
         } else if (len > 0) {
@@ -7253,9 +4746,9 @@ static int robot_consume(void) {
 static void robot_tick(void) {
     if (robot_state != ROBOT_PENSA) return;
 
-    // Il permesso decade se il robottino lascia la finestra a meta' strada
-    if (!robot_permesso(robot_win)) {
-        ta_append_win(robot_win, robot_area, "\n[Il robottino se n'e' andato: richiesta interrotta]");
+    // Il permesso decade se il robottino lascia l'app a meta' strada
+    if (!robot_permesso(robot_pid)) {
+        robot_emit("\n[The robot left: request stopped]");
         robot_reset();
         return;
     }
@@ -7269,8 +4762,7 @@ static void robot_tick(void) {
             robot_phase = 2;
             robot_last = system_ticks;
         } else if (st == TCP_ERRORE || system_ticks - robot_t0 > ROBOT_CONN_TO) {
-            ta_append_win(robot_win, robot_area,
-                          "[Nessuna risposta da Ollama: e' in esecuzione sul Mac?]");
+            robot_emit("[No answer from Ollama: is it running on the Mac?]");
             robot_reset();
         }
         return;
@@ -7283,10 +4775,10 @@ static void robot_tick(void) {
         if (done || st == TCP_FINITA) {
             robot_reset();
         } else if (st == TCP_ERRORE) {
-            ta_append_win(robot_win, robot_area, "\n[Connessione interrotta]");
+            robot_emit("\n[Connection lost]");
             robot_reset();
         } else if (system_ticks - robot_last > ROBOT_IDLE_TO) {
-            ta_append_win(robot_win, robot_area, "\n[Tempo scaduto]");
+            robot_emit("\n[Timed out]");
             robot_reset();
         }
     }
@@ -7294,267 +4786,1048 @@ static void robot_tick(void) {
 
 // --- IL VERO GESTORE DELLE SYSCALL ---
 // Adesso riceve i parametri direttamente da Assembly
+// Richiesta della syscall 27 (stessa forma di file_part_t in antem_libc/stdio.h)
+typedef struct {
+    const char* path;
+    uint8_t* buf;
+    uint32_t offset;   // da dove leggere
+    uint32_t len;      // quanti byte al massimo
+    uint32_t got;      // risposta: quanti byte letti
+    uint32_t size;     // risposta: grandezza del file
+    int ok;            // risposta: 0 se il file non c'e' o e' rovinato
+} file_part_t;
+
+// Definite piu' sotto, con il menu principale del kernel
+static void system_shutdown(void);
+
+
+// ============================================================================
+// COMANDI DI SISTEMA PER IL TERMINALE
+// I comandi del terminale sono programmi; quelli che guardano dentro il
+// kernel gli chiedono i dati. Due strade:
+//   - dati grezzi (sys_info, proc_list): il comando li formatta da se'
+//   - kcmd: "esegui questa funzione del kernel e dammi cio' che stampa".
+//     La esegue il ciclo principale, non la syscall: ping, http e arping
+//     aspettano la risposta guardando l'orologio, che dentro una syscall e'
+//     fermo, e la scheda di rete la deve toccare un solo ciclo.
+// ============================================================================
+void net_report(void);
+void net_arping(void);
+void net_http_test(void);
+void net_ping(void);
+
+// Richiesta della syscall 60 (stessa forma di kcmd_req_t in antem_libc)
+typedef struct {
+    const char* name;    // "pci", "net", "ping", "arping", "http", "insmod"
+    const char* arg;     // l'argomento (insmod: il percorso del driver)
+    char* buf;           // l'uscita
+    int max;
+    int len;             // risposta: byte scritti, -1 comando sconosciuto
+} kcmd_req_t;
+
+static volatile int kcmd_pid = 0;      // chi ha chiesto (0 = nessuno)
+static volatile int kcmd_done = 0;
+static char kcmd_name[16];
+static char kcmd_arg[128];
+
+static int kname_is(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+// Il ciclo principale esegue il comando in attesa, con print_term catturata
+static void kcmd_service(void) {
+    if (!kcmd_pid || kcmd_done) return;
+    if (!PROC(kcmd_pid).active) { kcmd_pid = 0; return; }   // non c'e' piu' nessuno da servire
+    kcmd_len = 0;
+    kcmd_out[0] = '\0';
+    kcmd_capture = 1;
+    if      (kname_is(kcmd_name, "pci"))    pci_scan();
+    else if (kname_is(kcmd_name, "net"))    net_report();
+    else if (kname_is(kcmd_name, "ping"))   net_ping();
+    else if (kname_is(kcmd_name, "arping")) net_arping();
+    else if (kname_is(kcmd_name, "http"))   net_http_test();
+    else if (kname_is(kcmd_name, "insmod")) {
+        int res = load_driver(kcmd_arg);
+        // Gli stessi messaggi del vecchio comando del terminale del kernel
+        if (res == 0)       print_term("Module run and unloaded from RAM.");
+        else if (res == 1)  print_term("Module loaded.");
+        else if (res == -1) print_term("ERROR: .drv module not found on disk.");
+        else if (res == -3) print_term("ERROR: not enough kernel memory.");
+        else                print_term("ERROR: the driver failed to initialize.");
+    }
+    kcmd_capture = 0;
+    kcmd_done = 1;
+    if (PROC(kcmd_pid).active && PROC(kcmd_pid).waiting_for_input == 2)
+        PROC(kcmd_pid).waiting_for_input = 0;
+}
+
+// Libero anche se chi lo occupava non c'e' piu' (ucciso mentre aspettava)
+static int kcmd_free(int pid) { (void)pid; return kcmd_pid == 0 || !PROC(kcmd_pid).active; }
+static int kcmd_mine(int pid) { return kcmd_pid == pid && kcmd_done; }
+
+// La syscall 60: aspetta il proprio turno, consegna la richiesta al ciclo
+// principale, aspetta che l'abbia eseguita e copia l'uscita
+static void sys_kcmd(kcmd_req_t* r) {
+    static const char* noti[] = { "pci", "net", "ping", "arping", "http", "insmod", 0 };
+    int ok = 0;
+    for (int i = 0; noti[i]; i++) if (kname_is(r->name, noti[i])) ok = 1;
+    if (!ok) { r->len = -1; return; }
+    wait_until(kcmd_free, ATTESA_SEMPRE);
+    int k = 0;
+    while (r->name[k] && k < 15) { kcmd_name[k] = r->name[k]; k++; }
+    kcmd_name[k] = '\0';
+    kcmd_arg[0] = '\0';
+    if (r->arg) abs_path(r->arg, kcmd_arg);
+    kcmd_done = 0;
+    kcmd_pid = current_pid;
+    wait_until(kcmd_mine, ATTESA_SEMPRE);
+    int n = 0;
+    while (n < kcmd_len && n < r->max - 1) { r->buf[n] = kcmd_out[n]; n++; }
+    if (r->max > 0) r->buf[n] = '\0';
+    r->len = n;
+    kcmd_pid = 0;
+}
+
+// Risposta della syscall 57 (stessa forma di sys_info_t in antem_libc)
+typedef struct {
+    uint32_t heap_used, heap_free;       // heap del kernel, in byte
+    uint32_t frames_used, frames_free;   // pagine fisiche da 4 KB
+    uint32_t fs_inodes, fs_blocks;       // il file system (ext2)
+    uint32_t fs_block_size;
+    uint32_t uptime_ticks;               // ticks since boot (100 a second)
+    uint32_t fs_free_blocks, fs_free_inodes;
+    uint32_t kernel_ticks, idle_ticks;   // the kernel's main loop: running, and of those asleep
+    uint32_t cpus_found, cpus_online;    // processors: in the computer, and started (smp.c)
+    uint32_t cpus_idle_ticks;            // the other processors' ticks in their idle loops
+    uint32_t cpus_ticks;                 // and all their ticks
+    uint32_t lock_wait_kc;               // all processors' waits for the kernel lock (1024 cycles)
+    uint32_t tsc_kc_tick;                // 1024s of cycles in a tick (0: not measured)
+} sys_info_t;
+
+static void sys_info(sys_info_t* o) {
+    o->heap_used = o->heap_free = 0;
+    for (mem_block_t* c = heap_head; c; c = c->next) {
+        if (c->is_free) o->heap_free += c->size; else o->heap_used += c->size;
+    }
+    o->frames_used = o->frames_free = 0;
+    for (uint32_t f = 0; f < pfa_max_frames; f++) {
+        if (pfa_bitmap[f / 32] & (1u << (f % 32))) o->frames_used++; else o->frames_free++;
+    }
+    // Buchi e moduli non sono memoria usata dalle app: non si contano
+    o->frames_used -= (o->frames_used >= pfa_riservati) ? pfa_riservati : o->frames_used;
+    // The root volume's counters, which ext2.c keeps right
+    ext2_superblock_t* sb = &ext2_root.sb;
+    int m = ext2_root.mounted;
+    o->fs_inodes = m ? sb->s_inodes_count : 0;
+    o->fs_blocks = m ? sb->s_blocks_count : 0;
+    o->fs_block_size = m ? ext2_root.bsize : 1024;
+    o->fs_free_blocks = m ? sb->s_free_blocks_count : 0;
+    o->fs_free_inodes = m ? sb->s_free_inodes_count : 0;
+    o->uptime_ticks = system_ticks;
+    o->kernel_ticks = PROC(0).cpu_ticks;
+    o->idle_ticks = idle_ticks;
+    o->cpus_found = (uint32_t)smp_found();
+    o->cpus_online = (uint32_t)smp_online();
+    o->cpus_idle_ticks = 0;
+    o->cpus_ticks = 0;
+    o->lock_wait_kc = 0;
+    for (int c = 0; c < CPU_MAX; c++) o->lock_wait_kc += cpus_k[c].wait_kc;
+    o->tsc_kc_tick = smp_tsc_kc_tick();
+    for (int c = 1; c < CPU_MAX; c++) {
+        o->cpus_idle_ticks += cpus_k[c].idle_ticks;
+        o->cpus_ticks += cpus_k[c].ticks;
+    }
+}
+
+// Una voce della syscall 58 (stessa forma di proc_info_t in antem_libc)
+typedef struct {
+    int pid, parent;
+    int state;           // 0 ready, 1 waiting (input, pipe, message), 2 ended (zombie), 3 stopped
+    char name[24];
+    uint32_t cpu_ticks;  // timer ticks spent running (100 a second)
+} proc_info_t;
+
+static int proc_list(proc_info_t* out, int max) {
+    int n = 0;
+    for (int p = 1; p < proc_n && n < max; p++) {
+        if (!PROC(p).active && !PROC(p).zombie) continue;
+        out[n].pid = p;
+        out[n].parent = PROC(p).parent_pid;
+        out[n].state = PROC(p).zombie ? 2 : PROC(p).stopped ? 3 :
+                       (PROC(p).waiting_for_input ? 1 : 0);
+        for (int k = 0; k < 24; k++) out[n].name[k] = PROC(p).name[k];
+        out[n].cpu_ticks = PROC(p).cpu_ticks;
+        n++;
+    }
+    return n;
+}
+
+// Il tema corrente: lo leggono il desktop come app e le app all'avvio
+static char current_theme[64] = "/system/themes/sea.json";
+
+// Richiesta della syscall 34 (stessa forma di dir_req_t in antem_libc)
+typedef struct {
+    const char* path;
+    char* names;       // max nomi, uno ogni stride byte
+    int stride;
+    int max;
+    int count;         // risposta: quanti nomi, -1 se non e' una cartella
+} dir_req_t;
+
+// Richiesta della syscall 29 (stessa forma di input_req_t in antem_libc)
+typedef struct {
+    input_event_t* buf;
+    int max;
+    uint32_t timeout;  // battiti; 0 = non aspettare, ATTESA_SEMPRE = senza limite
+    int count;         // risposta: eventi copiati, -1 se lo schermo non e' suo
+} input_req_t;
+
+// Richieste delle syscall 43 e 46/47 (stessa forma in antem_libc)
+typedef struct {
+    const char* path;
+    const char* cmdline;
+    int fd_in, fd_out, fd_err;   // -1: gli stessi del padre
+    int pid;                     // risposta
+} spawn_req_t;
+typedef struct {
+    int fd;
+    char* buf;
+    int n;
+    int res;                     // risposta: byte letti/scritti, 0 fine, <0 errore
+} io_req_t;
+
 void syscall_handler(uint32_t sys_id, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
 
+    // SYSCALL 1: SCRIVERE UNA RIGA. Chi ha i flussi scrive sull'uscita
+    // (antem_libc); senza flussi (un'app lanciata dal desktop) la riga
+    // finisce nel registro del kernel.
     if (sys_id == 1) {
         print_term((const char*)arg1);
-        // INVECE DI FORZARE IL DISEGNO, ALZIAMO SOLO LA BANDIERINA
-        // Sarà il ciclo main() a disegnare lo schermo quando ha tempo, fluidificando tutto
-        refresh_requested = 1; 
     }
-    else if (sys_id == 2) {
-        for(int i=0; i<TERM_MAX_ROWS; i++) term_history[i][0] = '\0'; 
-        term_scroll = 0;
-        render_desktop(mouse_x, mouse_y, is_clicking);
-    }
+    // SYSCALL 3: LEGGERE UNA RIGA senza flussi. Non c'e' piu' il
+    // terminale del kernel da cui leggerla: la riga e' vuota.
     else if (sys_id == 3) {
-        // Diciamo al Kernel di cosa abbiamo bisogno
-        process_table[current_pid].input_buffer = (char*)arg1;
-        process_table[current_pid].input_max = arg2;
-        process_table[current_pid].input_idx = 0;
-        process_table[current_pid].waiting_for_input = 1;
-        
-        print_term("> "); 
-        
-        // Diciamo alla CPU di ricominciare ad ascoltare il Timer e la tastiera
-        asm volatile("sti");
-        
-        // L'app si addormenta. Ora il Timer PUÒ interromperla per far scorrere il Multitasking
-        while(process_table[current_pid].waiting_for_input == 1) {
-            asm volatile("pause"); 
-        }
+        if (arg1 && arg2 > 0) ((char*)arg1)[0] = '\0';
     }
     else if (sys_id == 4) {
-        process_table[current_pid].is_critical_io = 1; // ALZIAMO LO SCUDO
+        PROC(current_pid).is_critical_io = 1; // ALZIAMO LO SCUDO
         // CODA DI ATTESA: Se il disco è bloccato (es. copia in corso), riaccendi
         // gli interrupt, aspetta un millisecondo e ritenta (Spinlock con Yield)
         while (vfs_lock == 1) {
-            asm volatile("sti \n pause \n cli"); 
+            asm volatile("int $0x81");   // let the holder finish 
         }
         uint32_t file_size = arg3;
         vfs_lock = 1; // Chiudiamo a nostra volta il lucchetto
 
         // Passiamo il file_size alla funzione del file system
-        if (ext2_write_file((const char*)arg1, (const char*)arg2, file_size)) {
-            print_term("API: File salvato su disco!");
+        char full[128];
+        abs_path((const char*)arg1, full);       // relativo alla cartella corrente
+        if (ext2_write_file(full, (const char*)arg2, file_size) == 1) {
+            print_term("API: File saved to disk!");
         } else {
-            print_term("API: ERRORE! Impossibile salvare il file.");
+            print_term("API: ERROR! Could not save the file.");
         }
         vfs_lock = 0; // Apriamo il lucchetto
-        process_table[current_pid].is_critical_io = 0; // ABBASSIAMO LO SCUDO
-        render_desktop(mouse_x, mouse_y, is_clicking);
+        PROC(current_pid).is_critical_io = 0; // ABBASSIAMO LO SCUDO
     }
 
     // ========================================================
-    // SYSCALL 5: LETTURA EVENTI MOUSE (Multi-Window Aware)
+    // SYSCALL 2, 5-9, 11, 14-22: IL VECCHIO DESKTOP DEL KERNEL (finestre,
+    // elementi grafici, mouse e tasti delle finestre, terminale). Non c'e'
+    // piu': le app disegnano nella loro superficie (antem_libc/gui_surface.c)
+    // e i comandi usano i flussi. Un'app compilata con la libreria vecchia le
+    // chiama ancora: si chiude, dicendo perche', invece di restare appesa ad
+    // aspettare finestre che nessuno mostra.
     // ========================================================
-    else if (sys_id == 5) {
-        mouse_state_t* app_mouse = (mouse_state_t*)arg1;
+    else if (sys_id == 2) {
+        // clear senza flussi: non c'e' niente da pulire
+    }
+    else if ((sys_id >= 5 && sys_id <= 9) || sys_id == 11 || (sys_id >= 14 && sys_id <= 22)) {
+        terminate_faulting_app("Old app (it uses the kernel desktop, which is gone): "
+                               "it must be rebuilt with antem_libc. Terminated.");
+    }
 
-        if (current_pid > 0) {
-            int top_win = window_order[0];
-            
-            // Controlliamo se la finestra in cima APPARTIENE a questa App
-            if (windows[top_win].active && windows[top_win].owner_pid == current_pid && windows[top_win].type == WIN_TYPE_APP_GUI) {
-                
-                // === FIX: IL RITORNO DELLO ZERO MAGICO ===
-                // Se la finestra colpita è la madre, la mascheriamo come '0' per l'SDK in Ring 3!
-                if (top_win == process_table[current_pid].linked_window) {
-                    app_mouse->win_id = 0;
-                } else {
-                    app_mouse->win_id = top_win; // Per i pop-up usiamo il vero ID
-                }
-                
-                app_mouse->clicked = is_clicking;
-                
-                app_mouse->x = mouse_x - (windows[top_win].x + 4);
-                app_mouse->y = mouse_y - (windows[top_win].y + 30);
-                
-                // Clic fuori dal canvas (es. barra del titolo)? Ignoriamo per l'App
-                if (app_mouse->x < 0 || app_mouse->y < 0 || 
-                    app_mouse->x > (windows[top_win].w - 8) || app_mouse->y > (windows[top_win].h - 34)) {
-                    app_mouse->clicked = 0; 
-                }
-            } else {
-                app_mouse->clicked = 0;
-                app_mouse->win_id = -1; // Nessuna nostra finestra a fuoco
+
+    // ========================================================
+    // SYSCALL 25: OROLOGIO. Scrive in *arg1 i battiti dall'avvio
+    // (100 al secondo): serve alle app per misurare il tempo.
+    // ========================================================
+    else if (sys_id == 25) {
+        uint32_t* dest = (uint32_t*)arg1;
+        if (dest) *dest = system_ticks;
+    }
+
+    // ========================================================
+    // SYSCALL 26: ATTESA CON SCADENZA. Come la 6 (gui_yield), ma
+    // l'app si risveglia comunque dopo arg1 battiti, anche se nessuno
+    // tocca mouse o tastiera: serve per le animazioni.
+    // ========================================================
+    else if (sys_id == 26) {
+        // La scadenza la controlla lo scheduler; qui si dorme come in gui_yield.
+        // Un evento del mouse o della tastiera puo' svegliare l'app anche prima.
+        uint32_t wake = system_ticks + (arg1 ? arg1 : 1);
+        if (wake == 0) wake = 1;                  // 0 vorrebbe dire "nessuna scadenza"
+        PROC(current_pid).wait_intr = 1;  // a signal ends the sleep
+        if (!signals_ready(current_pid) && !PROC(current_pid).stop_pending) {
+            PROC(current_pid).wake_tick = wake;
+            PROC(current_pid).waiting_for_input = 2;
+            asm volatile("sti");
+            while (PROC(current_pid).waiting_for_input == 2) {
+                asm volatile("int $0x81");           // someone else runs at once
             }
+            asm volatile("cli");
         }
-    }
-    // ========================================================
-    // SYSCALL 6: YIELD (Attesa Eventi GUI)
-    // ========================================================
-    else if (sys_id == 6) {
-        process_table[current_pid].waiting_for_input = 2; // 2 = Sospeso fino a evento Mouse!
-        asm volatile("sti");
-        while(process_table[current_pid].waiting_for_input == 2) {
-            asm volatile("pause"); 
-        }
+        PROC(current_pid).wait_intr = 0;
+        PROC(current_pid).wake_tick = 0;
     }
 
     // ========================================================
-    // SYSCALL 7: DISEGNO INTERFACCIA (Retained Mode)
+    // SYSCALL 27: LETTURA DI UN PEZZO DI FILE. La syscall 10 legge
+    // un file intero ma al massimo 300 KB, perche' non sa quanto e'
+    // grande il buffer dell'app. Questa legge req->len byte da
+    // req->offset: i file grandi (immagini, sfondi) si leggono a pezzi.
     // ========================================================
-    else if (sys_id == 7) {
-        gui_element_t* app_gui = (gui_element_t*)arg1;
-        int target_win_id = (int)arg2; // ORA LE APP POSSONO SCEGLIERE LA TELA!
-        
-        if (current_pid > 0) {
-            int win_id = target_win_id;
-            // Se l'app usa le vecchie funzioni (arg2 == 0 o -1), usiamo la finestra madre
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-            
-            // VERIFICA SICUREZZA: L'app possiede davvero questa finestra?
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                if (app_gui->type == 0) {
-                    windows[win_id].ui_count = 0; // Se Type 0, svuotiamo la tela
-                    
-                    // L'app ha iniziato a disegnare: rendiamo visibile la finestra!
-                    windows[win_id].is_initializing = 0; 
+    else if (sys_id == 27) {
+        file_part_t* req = (file_part_t*)arg1;
+        PROC(current_pid).is_critical_io = 1; // ALZIAMO LO SCUDO
+        while (vfs_lock == 1) {
+            asm volatile("int $0x81");   // let the holder finish
+        }
+        vfs_lock = 1;
+        req->got = 0;
+        req->size = 0;
+        char full[128];
+        abs_path(req->path, full);               // relativo alla cartella corrente
+        req->ok = ext2_read_file(full, NULL, 0, &req->size) &&
+                  ext2_read_range(full, req->offset, req->buf, req->len, &req->got);
+        vfs_lock = 0;
+        PROC(current_pid).is_critical_io = 0; // ABBASSIAMO LO SCUDO
+    }
 
-                    // Reset del pavimento, da cui ripartira' la crescita sui contenuti.
-                    // Se lo sviluppatore ha scelto un minimo vale quello; altrimenti la
-                    // misura d'apertura, come e' sempre stato.
-                    if (windows[win_id].dev_min_w > 0) {
-                        windows[win_id].min_w = windows[win_id].dev_min_w;
-                        windows[win_id].min_h = windows[win_id].dev_min_h;
-                    } else {
-                        windows[win_id].min_w = windows[win_id].base_w;
-                        windows[win_id].min_h = windows[win_id].base_h;
-                    }
-                }  
-                else if (windows[win_id].ui_count < 32) {
-                    
-                    // --- DECODIFICA DEI FLAG ---
-                    int incoming_type = app_gui->type;
-                    int base_type = incoming_type & 0xFF;  // Mantiene solo il tipo base (0-5)
-                    int ignore_w = incoming_type & 0x0100; // Flag: Evita espansione X
-                    int ignore_h = incoming_type & 0x0200; // Flag: Evita espansione Y
+    // ========================================================
+    // SYSCALL 28: PRENDERE LO SCHERMO. Il framebuffer compare nella
+    // memoria dell'app a USER_DEV_BASE; in *arg2 il risultato (0 = fatto).
+    // arg3: 0 per un desktop, 1 per la console (display_take_console).
+    // ========================================================
+    else if (sys_id == 28) {
+        int* res = (int*)arg2;
+        int r = (current_pid > 0) ? display_take(current_pid, (display_info_t*)arg1, arg3 == 0) : -1;
+        if (res) *res = r;
+    }
 
-                    gui_element_t* dest = &windows[win_id].ui_elements[windows[win_id].ui_count];
-                    
-                    // FIX GRASSETTO: Preserviamo il bit 0x0400 (Bold) insieme al tipo base
-                    dest->type = base_type | (incoming_type & 0x0400); 
-                    
-                    dest->x = app_gui->x; dest->y = app_gui->y;
-                    dest->w = app_gui->w; dest->h = app_gui->h;
-                    dest->color1 = app_gui->color1; 
-                    dest->color2 = app_gui->color2; 
-                    
-                    if (base_type == 5) {
-                        dest->color1 = app_gui->color1;
-                    }
-
-                    // Il testo dell'app e' UTF-8: dentro il sistema diventa Latin-1
-                    utf8_to_latin1(dest->text, 256, app_gui->text, 256);
-                    windows[win_id].ui_count++;
-
-
-
-                    // Area di testo: il suo buffer vive nel kernel e si crea al
-                    // primo fotogramma in cui l'app la dichiara.
-                    if (base_type == 6) {
-                        int ti = dest->color2 & 0xFF;
-                        if (ti < TA_MAX && !windows[win_id].ta[ti].buf)
-                            ta_alloc(&windows[win_id].ta[ti]);
-                    }
-                    // ===================================================
-                    // IL CUORE DEL CONTENT-AWARE WINDOW SIZING
-                    // ===================================================
-                    int el_w = dest->w;
-                    int el_h = dest->h;
-                    
-                    // Il bit 0x400 marca il grassetto: va tolto prima di
-                    // confrontare il tipo, altrimenti il testo bold non viene
-                    // riconosciuto come tale e la sua altezza resta arbitraria.
-                    if ((dest->type & 0xFF) == 3) {
-                        el_w = get_prop_string_width(dest->text);
-                        el_h = 16;
-                    }
-                    
-                    int req_w = dest->x + el_w + 24; 
-                    int req_h = dest->y + el_h + 40;
-                    
-                    // 1. LA LARGHEZZA: Espandiamo SOLO se NON c'è il flag e non è Testo
-                    if (!ignore_w && (dest->type & 0xFF) != 3) {
-                        if (req_w > windows[win_id].min_w) windows[win_id].min_w = req_w;
-                    }
-                    
-                    // 2. L'ALTEZZA: Espandiamo SOLO se NON c'è il flag
-                    if (!ignore_h) {
-                        if (req_h > windows[win_id].min_h) windows[win_id].min_h = req_h;
-                    }
-                    
-                    // 3. Applichiamo l'espansione visiva
-                    if (windows[win_id].w < windows[win_id].min_w) windows[win_id].w = windows[win_id].min_w;
-                    if (windows[win_id].h < windows[win_id].min_h) windows[win_id].h = windows[win_id].min_h;
-                }
-                refresh_requested = 1; 
+    // ========================================================
+    // SYSCALL 29: EVENTI GREZZI. Solo per chi ha lo schermo: copia in
+    // req->buf fino a req->max eventi, aspettando al piu' req->timeout
+    // battiti che ne arrivi almeno uno (ATTESA_SEMPRE = senza limite).
+    // ========================================================
+    else if (sys_id == 29) {
+        input_req_t* req = (input_req_t*)arg1;
+        req->count = 0;
+        if (current_pid > 0 && current_pid == display_owner_pid) {
+            PROC(current_pid).wait_intr = 1;
+            wait_until(input_pronto, req->timeout);
+            PROC(current_pid).wait_intr = 0;
+            // Mentre dormiva lo schermo puo' essere passato al desktop: gli
+            // eventi ora sono suoi
+            if (current_pid != display_owner_pid) req->count = -1;
+            else while (req->count < req->max && input_tail != input_head) {
+                req->buf[req->count++] = input_queue[input_tail];
+                input_tail = (input_tail + 1) % INPUT_QUEUE;
             }
-        }
-    }
-
-    // ========================================================
-    // SYSCALL 8: LETTURA TASTIERA (Real-time)
-    // ========================================================
-    else if (sys_id == 8) {
-        char* key_dest = (char*)arg1;
-
-        // LA PATCH ANTI-FANTASMA: Ricevi il tasto SOLO se sei la finestra in primo piano
-        // ECCEZIONE: Se sei al secondo posto (window_order[1]) ma sopra di te c'è il Menu Start,
-        // sei comunque l'App attiva e ricevi la digitazione
-        int is_top = 0;
-        if (current_pid > 0) {
-            int win_id = process_table[current_pid].linked_window;
-            if (global_active_win == win_id) { // Usa il nuovo focus
-                is_top = 1;
-            } else if (global_active_win != -1 && windows[global_active_win].type == WIN_TYPE_START_MENU && window_order[1] == win_id) {
-                is_top = 1; // Eccezione per il menu start aperto
-            }
-        }
-
-        if (is_top) {
-            *key_dest = last_key_pressed;
-            last_key_pressed = 0; // Svuotiamo la buca delle lettere dopo averla letta
         } else {
-            *key_dest = 0; // Se sei in background, il Kernel ti ignora e restituisce "nessun tasto" (0).
+            req->count = -1;
         }
     }
 
     // ========================================================
-    // SYSCALL 9: INFO DIMENSIONI FINESTRA (Context-Aware)
+    // SYSCALL 30: MANDARE UN MESSAGGIO a un processo (arg1 = pid,
+    // arg2 = il messaggio). In *arg3: 0 consegnato, -1 destinatario
+    // inesistente, -2 casella piena.
     // ========================================================
-    else if (sys_id == 9) {
-        int* w_dest = (int*)arg1;
-        int* h_dest = (int*)arg2;
-        int target_win_id = (int)arg3; // Leggiamo il contesto dal registro EDX
+    else if (sys_id == 30) {
+        int r = msg_send(current_pid, (int)arg1, (const msg_t*)arg2);
+        if (arg3) *(int*)arg3 = r;
+    }
 
+    // ========================================================
+    // SYSCALL 31: RICEVERE UN MESSAGGIO. Aspetta al piu' arg2 battiti;
+    // in *arg3 1 se in arg1 c'e' un messaggio, 0 se non e' arrivato.
+    // ========================================================
+    else if (sys_id == 31) {
+        int got = 0;
         if (current_pid > 0) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-            
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                *w_dest = windows[win_id].w; // Consegniamo la larghezza
-                *h_dest = windows[win_id].h; // Consegniamo l'altezza
+            PROC(current_pid).wait_intr = 1;   // a signal cuts the wait short
+            wait_until(mailbox_pronta, arg2);
+            PROC(current_pid).wait_intr = 0;
+            if (mailbox_pronta(current_pid)) {
+                *(msg_t*)arg1 = PROC(current_pid).mailbox[PROC(current_pid).mb_tail];
+                PROC(current_pid).mb_tail = (PROC(current_pid).mb_tail + 1) % MAILBOX_SIZE;
+                got = 1;
+            }
+        }
+        if (arg3) *(int*)arg3 = got;
+    }
+
+    // ========================================================
+    // SYSCALL 33: DATA E ORA dall'orologio della scheda madre, in
+    // *arg1 (stessa forma di rtc_time_t in antem_libc)
+    // ========================================================
+    else if (sys_id == 33) {
+        int* t = (int*)arg1;
+        if (t) {
+            read_rtc();
+            t[0] = rtc_second; t[1] = rtc_minute; t[2] = rtc_hour;
+            t[3] = rtc_day;    t[4] = rtc_month;  t[5] = rtc_year;
+        }
+    }
+
+    // ========================================================
+    // SYSCALL 34: ELENCO DI UNA CARTELLA (vedi ext2_list_dir)
+    // ========================================================
+    else if (sys_id == 34) {
+        dir_req_t* req = (dir_req_t*)arg1;
+        PROC(current_pid).is_critical_io = 1;
+        while (vfs_lock == 1) {
+            asm volatile("int $0x81");   // let the holder finish
+        }
+        vfs_lock = 1;
+        char full[128];
+        abs_path(req->path, full);               // relativo alla cartella corrente
+        req->count = (req->stride > 1 && req->max > 0)
+                   ? ext2_list_dir(full, req->names, req->stride, req->max) : -1;
+        vfs_lock = 0;
+        PROC(current_pid).is_critical_io = 0;
+    }
+
+    // ========================================================
+    // SYSCALL 35: AVVIARE UN'APP (arg1 = percorso del .edxi), come dal
+    // menu principale. In *arg2 il pid, -1 se non e' partita. arg3, se c'e',
+    // e' la riga di comando (argv): il desktop apre cosi' le app da terminale
+    // dentro un terminale ("terminal /apps/app.edxi"). Diversamente da
+    // spawn, l'app non ha un padre: nessuno deve raccoglierla.
+    // ========================================================
+    else if (sys_id == 35) {
+        char full[128];
+        abs_path((const char*)arg1, full);       // relativo alla cartella corrente
+        int pid = spawn_edxi(full);
+        if (pid >= 0 && arg3) spawn_put_args(pid, (const char*)arg3);
+        spawn_ready(pid);
+        if (arg2) *(int*)arg2 = pid;
+    }
+
+    // ========================================================
+    // SYSCALL 36: SPEGNIMENTO (il pulsante Exit del menu). Non torna.
+    // ========================================================
+    else if (sys_id == 36) {
+        system_shutdown();
+    }
+
+    // ========================================================
+    // SYSCALL 37: CREARE UNA SUPERFICIE di arg2 byte (intestazione
+    // compresa; 0 = grande come uno schermo 1024x768). In *arg1 il suo
+    // numero (-1 se non si puo'), in *arg3 (se non e' 0) il suo indirizzo.
+    // ========================================================
+    else if (sys_id == 37) {
+        int id = (current_pid > 0) ? surface_create(current_pid, arg2) : -1;
+        if (arg1) *(int*)arg1 = id;
+        if (arg3) *(uint32_t*)arg3 = (id >= 0) ? SURF(id).va : 0;
+    }
+
+    // ========================================================
+    // SYSCALL 38: CHIUDERE UNA PROPRIA SUPERFICIE (arg1 = numero)
+    // ========================================================
+    else if (sys_id == 38) {
+        int id = (int)arg1;
+        if (surf_valid(id) && SURF(id).owner == current_pid)
+            surface_destroy(id);
+    }
+
+    // ========================================================
+    // SYSCALL 82: A NEW SIZE FOR ONE'S OWN SURFACE (arg1 = its number,
+    // arg2 = the bytes it needs, header included). In *arg3 its address,
+    // maybe new (0: it could not, the old one stays).
+    // ========================================================
+    else if (sys_id == 82) {
+        int id = (int)arg1;
+        uint32_t va = 0;
+        if (surf_valid(id) && SURF(id).owner == current_pid && arg2 <= USER_SURF_END - USER_SURF_BASE)
+            va = surface_resize(id, arg2);
+        if (arg3) *(uint32_t*)arg3 = va;
+    }
+
+    // ========================================================
+    // SYSCALL 83: WHERE A SURFACE IS (arg1 = its number): in *arg2 its
+    // address, in *arg3 its size in bytes (0 and 0 if it is not there).
+    // For its app and for the desktop.
+    // ========================================================
+    else if (sys_id == 84) {
+        // SYSCALL 84: THE APP'S OWN MEMORY MAP. arg1 = 4 numbers: where its
+        // heap ends, its command line, its stack's top, its space's end
+        // (they follow the space's size, decided at boot)
+        if (arg1) {
+            uint32_t* o = (uint32_t*)arg1;
+            o[0] = USER_DEV_BASE; o[1] = USER_ARGS; o[2] = USER_STACK_TOP; o[3] = USER_BASE + USER_SIZE;
+        }
+    }
+    else if (sys_id == 83) {
+        int id = (int)arg1;
+        int ok = surf_valid(id) && (SURF(id).owner == current_pid || current_pid == display_owner_pid);
+        if (arg2) *(uint32_t*)arg2 = ok ? SURF(id).va : 0;
+        if (arg3) *(uint32_t*)arg3 = ok ? SURF(id).npages * 4096 : 0;
+    }
+
+    // ========================================================
+    // SYSCALL 39: CHI E' IL DESKTOP. In *arg1 il pid del desktop, 0 se lo
+    // schermo non e' di nessuno (l'avvio), -1 se e' della console.
+    // ========================================================
+    else if (sys_id == 39) {
+        // -1: lo schermo e' della console, non c'e' nessun desktop
+        if (arg1) *(int*)arg1 = display_is_desktop ? display_owner_pid
+                                                   : (display_owner_pid > 0 ? -1 : 0);
+    }
+
+    // ========================================================
+    // SYSCALL 40: IL TITOLO DELLA PROPRIA FINESTRA: il nome del file
+    // (es. "calculator.edxi"), in arg1, al massimo arg2 byte. Serve all'app
+    // che disegna nella sua superficie per intitolarla col suo nome.
+    // ========================================================
+    else if (sys_id == 40) {
+        char* dst = (char*)arg1;
+        int max = (int)arg2, k = 0;
+        if (dst && max > 0) {
+            const char* n = (current_pid > 0) ? PROC(current_pid).name : "";
+            const char* est = ".edxi";
+            for (int i = 0; n[i] && k < max - 1; i++) dst[k++] = n[i];
+            for (int i = 0; est[i] && k < max - 1; i++) dst[k++] = est[i];
+            dst[k] = '\0';
+        }
+    }
+
+    // ========================================================
+    // SYSCALL 41: LA MASCOTTE E' SULL'APP arg1 (0 = a casa). Solo il
+    // desktop come app puo' dirlo: e' lui a disegnarla e a spostarla.
+    // ========================================================
+    else if (sys_id == 41) {
+        if (current_pid > 0 && current_pid == display_owner_pid)
+            robot_host_pid = (int)arg1;
+    }
+
+    // ========================================================
+    // SYSCALL 85 (04-12-2026): a robot is on app arg1's tray (arg2 = 1) or
+    // left it (0). Only the desktop (whoever has the screen) says so. Many
+    // apps may have one at the same time: one robot each.
+    // ========================================================
+    else if (sys_id == 85) {
+        int pid = (int)arg1;
+        if (current_pid > 0 && current_pid == display_owner_pid && pid > 0 && pid < proc_n)
+            PROC(pid).robot_ok = arg2 ? 1 : 0;
+    }
+
+    // ========================================================
+    // SYSCALL 42: RITIRARE LA RISPOSTA DEL ROBOTTINO (desktop come app):
+    // copia in arg1 al massimo arg2 byte; in *arg3 quanti. Solo l'app
+    // che ha fatto la richiesta.
+    // ========================================================
+    else if (sys_id == 42) {
+        char* dst = (char*)arg1;
+        int max = (int)arg2, n = 0;
+        if (dst && max > 0 && current_pid > 0 && current_pid == robot_out_pid) {
+            while (n < robot_out_len && n < max - 1) { dst[n] = robot_out[n]; n++; }
+            dst[n] = '\0';
+            // Quello che non e' entrato resta per il prossimo ritiro
+            for (int i = n; i < robot_out_len; i++) robot_out[i - n] = robot_out[i];
+            robot_out_len -= n;
+        }
+        if (arg3) *(int*)arg3 = n;
+    }
+
+    // ========================================================
+    // SYSCALL 43-50: FLUSSI, TUBI E PROCESSI (vedi la sezione omonima)
+    // 43 spawn, 44 wait, 45 pipe, 46 read, 47 write, 48 close,
+    // 49 chdir, 50 getcwd, 51 fd_poll. Il risultato va in *arg3 (o nel
+    // campo res).
+    // ========================================================
+    else if (sys_id == 43) {
+        spawn_req_t* r = (spawn_req_t*)arg1;
+        r->pid = (current_pid > 0) ? sys_spawn(r->path, r->cmdline, r->fd_in, r->fd_out, r->fd_err) : -1;
+    }
+    else if (sys_id == 44) {
+        int res = (current_pid > 0) ? sys_wait((int)arg1, (int*)arg2) : -1;
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 45) {
+        int res = (current_pid > 0) ? sys_pipe((int*)arg1) : -1;
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 46 || sys_id == 47) {
+        io_req_t* r = (io_req_t*)arg1;
+        r->res = (sys_id == 46) ? sys_read(r->fd, r->buf, r->n) : sys_write(r->fd, r->buf, r->n);
+    }
+    // ========================================================
+    // SYSCALL 52-56: I FILE PER IL TERMINALE. 52 open (arg2: 0 lettura,
+    // 1 scrittura, 2 in coda), 53 stat (in arg2: tipo e grandezza),
+    // 54 unlink, 55 mkdir, 56 rmdir (arg2 = 1: con tutto il contenuto).
+    // Risultato in *arg3: 0 (o il descrittore) se riesce, -1 se no.
+    // ========================================================
+    else if (sys_id == 52) {
+        int res = (current_pid > 0 && arg1) ? sys_open((const char*)arg1, (int)arg2) : -1;
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id >= 53 && sys_id <= 56) {
+        int res = -1;
+        if (current_pid > 0 && arg1) {
+            char full[128];
+            abs_path((const char*)arg1, full);
+            int t = -1; uint32_t sz = 0;
+            vfs_acquire();
+            // stat follows symbolic links; unlink, mkdir and rmdir look at
+            // the name itself (a link to a directory is unlinked, not removed)
+            int esiste = (sys_id == 53) ? (path_stat(full, &t, &sz) == 0)
+                                        : (ext2_lstat(full, &t, &sz, 0) == 0);
+            if (sys_id == 53) {
+                if (esiste && arg2) { ((int*)arg2)[0] = t; ((int*)arg2)[1] = (int)sz; res = 0; }
+            } else if (sys_id == 54) {
+                if (esiste && t != 1) res = (ext2_delete_file(full) == 1) ? 0 : -1;
+            } else if (sys_id == 55) {
+                if (!esiste) res = (ext2_make_directory(full) == 1) ? 0 : -1;
+            } else {
+                // Come su Linux, rmdir vuole la cartella vuota; con arg2 = 1
+                // (rm -r) si porta via tutto quello che contiene
+                static char nomi[1][4];
+                if (esiste && t == 1 && !(full[0] == '/' && full[1] == '\0') &&
+                    (arg2 == 1 || ext2_list_dir(full, &nomi[0][0], 4, 1) == 0))
+                    res = (ext2_remove_directory(full) == 1) ? 0 : -1;
+            }
+            vfs_release();
+        }
+        if (arg3) *(int*)arg3 = res;
+    }
+    // ========================================================
+    // SYSCALL 57-61: SISTEMA PER IL TERMINALE (vedi COMANDI DI SISTEMA)
+    // 57 sys_info, 58 proc_list, 59 kill, 60 kcmd, 61 tema corrente
+    // ========================================================
+    else if (sys_id == 57) {
+        if (arg1) sys_info((sys_info_t*)arg1);
+    }
+    else if (sys_id == 58) {
+        int n = arg1 ? proc_list((proc_info_t*)arg1, (int)arg2) : 0;
+        if (arg3) *(int*)arg3 = n;
+    }
+    else if (sys_id == 59) {
+        int pid = (int)arg1, res = -1;
+        if (pid > 0 && pid < proc_n && pid != current_pid && PROC(pid).active)
+            res = send_signal(pid, SIGKILL);
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 60) {
+        if (current_pid > 0 && arg1) sys_kcmd((kcmd_req_t*)arg1);
+    }
+    else if (sys_id == 61) {
+        // arg1 = nuovo tema (0 = solo leggere), arg2 = dove scrivere quello corrente
+        int res = 0;
+        if (arg1) {
+            char full[128];
+            abs_path((const char*)arg1, full);
+            res = -1;
+            if (load_theme(full)) {
+                int k = 0;
+                while (full[k] && k < 63) { current_theme[k] = full[k]; k++; }
+                current_theme[k] = '\0';
+                config_set(CONFIG_SYSTEM, "theme", current_theme);   // kept for the next start
+                res = 0;
+            }
+        }
+        if (arg2) { int k = 0; while (current_theme[k]) { ((char*)arg2)[k] = current_theme[k]; k++; } ((char*)arg2)[k] = '\0'; }
+        if (arg3) *(int*)arg3 = res;
+    }
+    // ========================================================
+    // SYSCALL 62: IL REGISTRO DEL KERNEL (dmesg). Copia in arg1, al
+    // massimo arg2 byte, le righe dalla piu' vecchia, ognuna con "\n";
+    // in *arg3 quanti byte. Se non entrano tutte, restano le piu' recenti.
+    // ========================================================
+    else if (sys_id == 62) {
+        char* dst = (char*)arg1;
+        int max = (int)arg2, n = 0;
+        if (dst && max > 0) {
+            // Si salta dall'inizio quanto serve perche' le ultime righe entrino
+            int tot = 0, prima = 0;
+            for (int r = 0; r < klog_quante; r++) {
+                const char* t = klog[(klog_testa + r) % KLOG_RIGHE];
+                int k = 0; while (t[k]) k++;
+                tot += k + 1;
+            }
+            while (tot > max - 1 && prima < klog_quante) {
+                const char* t = klog[(klog_testa + prima) % KLOG_RIGHE];
+                int k = 0; while (t[k]) k++;
+                tot -= k + 1;
+                prima++;
+            }
+            for (int r = prima; r < klog_quante; r++) {
+                const char* t = klog[(klog_testa + r) % KLOG_RIGHE];
+                for (int k = 0; t[k] && n < max - 2; k++) dst[n++] = t[k];
+                if (n < max - 1) dst[n++] = '\n';
+            }
+            dst[n] = '\0';
+        }
+        if (arg3) *(int*)arg3 = n;
+    }
+    // ========================================================
+    // SYSCALL 63: THE SCREEN SIZES. arg1 points to a video_modes_t (same
+    // layout in antem_libc/stdio.h): how many, which one is on, which card,
+    // the sizes.
+    // SYSCALL 64: SWITCHES TO arg1 x arg2; *arg3 is 0 on success. The screen
+    // owner gets SCREEN_CHANGED and takes the screen again (display_take).
+    // ========================================================
+    else if (sys_id == 63) {
+        typedef struct { int count, current, type; int w[VIDEO_SIZES], h[VIDEO_SIZES]; char name[40]; } video_modes_t;
+        video_modes_t* o = (video_modes_t*)arg1;
+        if (o) {
+            o->count = video_nmodi; o->current = -1; o->type = video_tipo;
+            // The card's name, from its driver ("" without one)
+            int k = 0;
+            if (video_drv) for (; video_drv->name[k] && k < 39; k++) o->name[k] = video_drv->name[k];
+            o->name[k] = '\0';
+            for (int i = 0; i < video_nmodi && i < VIDEO_SIZES; i++) {
+                o->w[i] = video_modi_w[i]; o->h[i] = video_modi_h[i];
+                if (video_modi_w[i] == fb_width && video_modi_h[i] == fb_height) o->current = i;
             }
         }
     }
+    else if (sys_id == 64) {
+        int res = video_imposta((int)arg1, (int)arg2);
+        if (res == 0) video_cambiata();
+        if (arg3) *(int*)arg3 = res;
+    }
+    // ========================================================
+    // SYSCALL 65: THE DISKS AND THEIR PARTITIONS (command disks). arg1
+    // points to a disks_info_t (same layout in antem_libc/unistd.h).
+    // ========================================================
+    else if (sys_id == 65) {
+        typedef struct { int type, position, writable, root; uint32_t sectors; char model[44]; } disk_info_t;
+        typedef struct { int disk, number, type, bootable, root; uint32_t start, sectors; } part_info_t;
+        typedef struct { int disk_count, part_count; disk_info_t d[5]; part_info_t p[16]; } disks_info_t;
+        disks_info_t* o = (disks_info_t*)arg1;
+        if (o) {
+            o->disk_count = disk_count;
+            o->part_count = part_count;
+            for (int i = 0; i < disk_count && i < 5; i++) {
+                o->d[i].type = disks[i].type;
+                o->d[i].position = disks[i].type == DISK_ATA ? (disks[i].channel * 2 + disks[i].slave)
+                                 : disks[i].type == DISK_AHCI ? 10 + disks[i].ahci_index : -1;
+                o->d[i].writable = disks[i].writable;
+                o->d[i].root = (i == root_disk && root_part < 0);
+                o->d[i].sectors = disks[i].sectors;
+                for (int k = 0; k < 41; k++) o->d[i].model[k] = disks[i].model[k];
+            }
+            for (int q = 0; q < part_count && q < 16; q++) {
+                o->p[q].disk = parts[q].disk;
+                o->p[q].number = parts[q].number;
+                o->p[q].type = parts[q].type;
+                o->p[q].bootable = parts[q].bootable;
+                o->p[q].root = (q == root_part);
+                o->p[q].start = parts[q].start;
+                o->p[q].sectors = parts[q].sectors;
+            }
+        }
+    }
+    // ========================================================
+    // SYSCALL 66: RAW SECTORS (the installer). arg1 points to a disk_io_t
+    // (same layout in antem_libc/unistd.h): count sectors from lba, read or
+    // written. Reads work on every disk; writes only on a disk unlocked
+    // with syscall 67, and count 0 with write flushes its cache.
+    // SYSCALL 67: UNLOCKS disk arg1 as an installation target; *arg3 0 if ok.
+    // SYSCALL 68: RESTART THE COMPUTER.
+    // ========================================================
+    else if (sys_id == 66) {
+        typedef struct { int disk; uint32_t lba; int count; uint8_t* buf; int write; int res; } disk_io_t;
+        disk_io_t* r = (disk_io_t*)arg1;
+        if (r) {
+            int done = 0;
+            if (r->write && r->count == 0) {
+                done = disk_flush(r->disk) ? 0 : -1;
+            } else {
+                for (int k = 0; k < r->count && k < 128; k++) {
+                    int ok = r->write ? disk_write_raw(r->disk, r->lba + k, r->buf + k * 512)
+                                      : disk_read(r->disk, r->lba + k, r->buf + k * 512);
+                    if (!ok) break;
+                    done++;
+                }
+            }
+            r->res = done;
+        }
+    }
+    else if (sys_id == 67) {
+        int res = disk_unlock((int)arg1);
+        if (res == 0) {
+            char m[60], n[12];
+            int k = 0;
+            const char* a = "Disk ";
+            while (*a) m[k++] = *a++;
+            itoa((uint32_t)arg1, n); for (char* c = n; *c; c++) m[k++] = *c;
+            a = " unlocked as an installation target.";
+            while (*a) m[k++] = *a++;
+            m[k] = '\0';
+            print_term(m);
+        }
+        if (arg3) *(int*)arg3 = res;
+    }
+    // ========================================================
+    // SYSCALL 86: LINKS AND RENAMING (06-12-2026, ext2.c). arg1 points to a
+    // link_req_t (same layout in antem_libc/unistd.h). op 0 link a -> b (a
+    // hard link), 1 symlink: a link b holding the text a, 2 readlink a into
+    // buf (max bytes), 3 rename a to b, 4 lstat a (type 0 file, 1 directory,
+    // 2 link; size, links). Paths are relative to the current directory; a
+    // symbolic link's target is kept as it is written. res as ext2.c gives
+    // it (1 or the length; lstat 0), -1 or less if it failed.
+    // ========================================================
+    else if (sys_id == 86) {
+        typedef struct { int op; const char* a; const char* b; char* buf; int max; int type; uint32_t size, links; int res; } link_req_t;
+        link_req_t* r = (link_req_t*)arg1;
+        if (r && current_pid > 0 && r->a) {
+            static char fa[128], fb[128];        // guarded by the vfs lock
+            int res = -1;
+            vfs_acquire();
+            if (r->op != 1) abs_path(r->a, fa);
+            if (r->b) abs_path(r->b, fb);
+            switch (r->op) {
+                case 0: if (r->b) res = ext2_link(fa, fb); break;
+                case 1: if (r->b) res = ext2_symlink(r->a, fb); break;
+                case 2: if (r->buf && r->max > 0) res = ext2_readlink(fa, r->buf, (uint32_t)r->max); break;
+                case 3: if (r->b) res = ext2_rename(fa, fb); break;
+                case 4: res = ext2_lstat(fa, &r->type, &r->size, &r->links); break;
+            }
+            vfs_release();
+            r->res = res;
+        } else if (r) r->res = -1;
+    }
+    // ========================================================
+    // SYSCALL 69: THE INSTALLER'S NEW VOLUME (ext2_target in ext2.c). arg1
+    // points to a target_fs_t (same layout in antem_libc/unistd.h). op 0
+    // starts formatting (disk, start, sectors: res = the number of groups),
+    // 1 formats group `size`, 2 ends it (the volume is then mounted), 3 makes
+    // the directory path, 4 writes the file path (data, size), 5 writes
+    // everything back and unmounts, 6 makes a symbolic link at path whose
+    // target is the text in data. Only on a disk unlocked with syscall 67.
+    // ========================================================
+    else if (sys_id == 69) {
+        typedef struct { int op; int disk; uint32_t start, sectors; const char* path; const char* data; uint32_t size; int res; } target_fs_t;
+        target_fs_t* r = (target_fs_t*)arg1;
+        if (r) {
+            int res = -1;
+            int d = (r->op == 0) ? r->disk : ext2_target.disk;
+            if (d >= 0 && d < disk_count && disks[d].target && (r->op == 0 || ext2_target.gd)) {
+                switch (r->op) {
+                    case 0:
+                        if (r->start < disks[d].sectors && r->sectors <= disks[d].sectors - r->start)
+                            res = (int)ext2_format_begin(&ext2_target, d, r->start, r->sectors, "Third-Millennium");
+                        break;
+                    case 1: res = ext2_format_group(&ext2_target, r->size) ? 0 : -1; break;
+                    case 2: res = ext2_format_end(&ext2_target) ? 0 : -1; break;
+                    case 3: res = r->path ? ext2v_make_directory(&ext2_target, r->path) : -1; break;
+                    case 4: res = r->path ? ext2v_write_file(&ext2_target, r->path, r->data, r->size) : -1; break;
+                    case 5: res = ext2v_sync(&ext2_target) ? 0 : -1; ext2v_unmount(&ext2_target); break;
+                    // 6: a symbolic link at path holding the target in data
+                    case 6: res = (r->path && r->data) ? ext2v_symlink(&ext2_target, r->data, r->path) : -1; break;
+                }
+            }
+            r->res = res;
+        }
+    }
+    // ========================================================
+    // SYSCALL 70: THE CONFIGURATION FILES (config.c). arg1 points to a
+    // config_req_t (same layout in antem_libc/unistd.h): op 0 reads key into
+    // value (max bytes), 1 writes it, 2 puts the computer's name in value.
+    // scope 0 is the system's file, 1 this computer's. res 1 if it worked.
+    // ========================================================
+    else if (sys_id == 70) {
+        typedef struct { int op, scope; const char* key; char* value; int max; int res; } config_req_t;
+        config_req_t* r = (config_req_t*)arg1;
+        if (r && r->value && (r->scope == CONFIG_SYSTEM || r->scope == CONFIG_MACHINE)) {
+            if (r->op == 0 && r->key) r->res = config_get(r->scope, r->key, r->value, r->max);
+            else if (r->op == 1 && r->key) r->res = config_set(r->scope, r->key, r->value);
+            else if (r->op == 2) {
+                const char* a = machine_description();
+                int k = 0;
+                while (a[k] && k < r->max - 1) { r->value[k] = a[k]; k++; }
+                if (r->max > 0) r->value[k] = '\0';
+                r->res = 1;
+            } else r->res = 0;
+        }
+    }
+    // ========================================================
+    // SYSCALLS 71-76: SESSIONS, GROUPS AND TERMINALS (see process_t).
+    // 71 setsid: the caller starts a session of its own (a terminal).
+    // 72 setpgid(arg1 pid, arg2 group): 0 = the caller, group 0 = the pid;
+    //    only the caller or one of its children, in the same session.
+    // 73 tcsetpgrp(arg1 group): the session's foreground group (0 = none).
+    // 74 session_signal(arg1 sig): Ctrl+C (SIGINT), Ctrl+Z (SIGTSTP) to the
+    //    foreground group.
+    // 75 waitpid without waiting (arg1 pid or -1, arg2 the status).
+    // 76 isatty(arg1 fd). The result goes to *arg3.
+    // ========================================================
+    else if (sys_id >= 71 && sys_id <= 76 && current_pid > 0) {
+        process_t* me = &PROC(current_pid);
+        int res = -1;
+        if (sys_id == 71) {
+            me->session = me->pgroup = current_pid;
+            me->fg_group = 0;
+            res = current_pid;
+        } else if (sys_id == 72) {
+            int pid = arg1 ? (int)arg1 : current_pid;
+            int grp = arg2 ? (int)arg2 : pid;
+            if (pid > 0 && pid < proc_n && PROC(pid).active &&
+                (pid == current_pid || PROC(pid).parent_pid == current_pid) &&
+                PROC(pid).session == me->session) {
+                PROC(pid).pgroup = grp;
+                res = 0;
+            }
+        } else if (sys_id == 73) {
+            int s = session_leader();
+            if (s) { PROC(s).fg_group = (int)arg1; res = 0; }
+        } else if (sys_id == 74) {
+            res = session_signal(arg1 ? (int)arg1 : SIGINT);
+        } else if (sys_id == 75) {
+            res = sys_wait_nohang((int)arg1, (int*)arg2);
+        } else {
+            res = sys_isatty((int)arg1);
+        }
+        if (arg3) *(int*)arg3 = res;
+    }
+    // ========================================================
+    // SYSCALLS 77-79: SIGNALS (see SIGNALS). 77 kill(arg1 pid, arg2 sig),
+    // a negative pid is a group; 78 signal(arg1 sig, arg2 handler or 0/1,
+    // arg3 the trampoline) returns the previous setting; 79 sigreturn, from
+    // the trampoline only. The result goes back in eax.
+    // ========================================================
+    else if (sys_id == 77 && current_pid > 0) {
+        PROC(current_pid).frame->eax = (uint32_t)sys_kill((int)arg1, (int)arg2);
+    }
+    else if (sys_id == 78 && current_pid > 0) {
+        PROC(current_pid).frame->eax = (uint32_t)sys_signal((int)arg1, arg2, arg3);
+    }
+    else if (sys_id == 79 && current_pid > 0) {
+        sys_sigreturn(PROC(current_pid).frame);
+    }
+    // ========================================================
+    // SYSCALL 80: KEYBOARD LAYOUTS (keymap.c). arg1 points to a
+    // keyboard_req_t (same layout in antem_libc/unistd.h): op 0 tells the
+    // code and name of layout `index` (res = how many there are), 1 the one
+    // in use (res = its index), 2 switches to `code` (res = its index, -1
+    // if unknown), 3 copies the four tables of layout `index`.
+    // ========================================================
+    else if (sys_id == 80) {
+        typedef struct { int op, index; char code[8]; char name[32]; unsigned char table[4][128]; int res; } keyboard_req_t;
+        keyboard_req_t* r = (keyboard_req_t*)arg1;
+        if (r) {
+            r->res = -1;
+            if (r->op == 0 && r->index >= 0 && r->index < keymap_count()) {
+                const char* c = keymap_code(r->index);
+                const char* n = keymap_name(r->index);
+                int k;
+                for (k = 0; c[k] && k < 7; k++) r->code[k] = c[k];
+                r->code[k] = '\0';
+                for (k = 0; n[k] && k < 31; k++) r->name[k] = n[k];
+                r->name[k] = '\0';
+                r->res = keymap_count();
+            } else if (r->op == 1) {
+                r->res = keymap_current();
+            } else if (r->op == 2) {
+                r->code[7] = '\0';
+                r->res = keymap_set(r->code);
+            } else if (r->op == 3 && r->index >= 0 && r->index < keymap_count()) {
+                for (int l = 0; l < 4; l++) {
+                    const unsigned char* t = keymap_table(r->index, l);
+                    for (int k = 0; k < 128; k++) r->table[l][k] = t[k];
+                }
+                r->res = 0;
+            }
+        }
+    }
+    // ========================================================
+    // SYSCALL 81: THE PROFILER. arg1 = 0 starts sampling process arg2
+    // (forgetting the old samples); arg1 = 1 stops and copies up to arg2
+    // samples to arg3, returning in eax how many there were.
+    // ========================================================
+    else if (sys_id == 81 && current_pid > 0) {
+        int res = -1;
+        if (arg1 == 0) { prof_n = 0; prof_pid = (int)arg2; res = 0; }
+        else if (arg1 == 1) {
+            prof_pid = 0;
+            uint32_t* out = (uint32_t*)arg3;
+            res = prof_n;
+            for (int i = 0; i < prof_n && i < (int)arg2 && out; i++) out[i] = prof_eip[i];
+        }
+        PROC(current_pid).frame->eax = (uint32_t)res;
+    }
+    else if (sys_id == 68) {
+        // The keyboard controller pulls the reset line; if that does not
+        // work, a triple fault (an empty IDT) restarts the CPU
+        asm volatile("cli");
+        for (int i = 0; i < 100000 && (inb(0x64) & 0x02); i++) ;
+        outb(0x64, 0xFE);
+        for (volatile int i = 0; i < 10000000; i++) ;
+        struct { uint16_t len; uint32_t base; } __attribute__((packed)) vuota = { 0, 0 };
+        asm volatile("lidt %0; int $3" : : "m"(vuota));
+    }
+    else if (sys_id == 51) {
+        int res = (current_pid > 0) ? sys_poll((int)arg1) : -1;
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 48) {
+        int res = sys_close((int)arg1);
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 49) {
+        int res = -1;
+        if (current_pid > 0 && arg1) {
+            char full[128];
+            abs_path((const char*)arg1, full);
+            uint32_t ino = ext2_resolve_path(full);
+            if (ino) {
+                ext2_inode_t d = ext2_get_inode_struct(ino);
+                if ((d.i_mode & 0xF000) == 0x4000) {
+                    for (int i = 0; i < 128; i++) PROC(current_pid).cwd[i] = full[i];
+                    res = 0;
+                }
+            }
+        }
+        if (arg3) *(int*)arg3 = res;
+    }
+    else if (sys_id == 50) {
+        char* dst = (char*)arg1;
+        int max = (int)arg2, k = 0;
+        if (dst && max > 0 && current_pid > 0) {
+            while (k < max - 1 && PROC(current_pid).cwd[k]) { dst[k] = PROC(current_pid).cwd[k]; k++; }
+            dst[k] = '\0';
+        }
+    }
+
+    // ========================================================
+    // SYSCALL 32: IL PROPRIO PID, in *arg1 (serve per farsi rispondere)
+    // ========================================================
+    else if (sys_id == 32) {
+        if (arg1) *(int*)arg1 = current_pid;
+    }
+
 
     // ========================================================
     // SYSCALL 10: LETTURA FILE (Dal disco alla RAM App)
     // ========================================================
     else if (sys_id == 10) {
-        process_table[current_pid].is_critical_io = 1; // ALZIAMO LO SCUDO
+        PROC(current_pid).is_critical_io = 1; // ALZIAMO LO SCUDO
         // CODA DI ATTESA
         while (vfs_lock == 1) {
-            asm volatile("sti \n pause \n cli"); 
+            asm volatile("int $0x81");   // let the holder finish 
         }
         uint32_t actual_size = 0;
 
         vfs_lock = 1; // Chiudiamo a nostra volta il lucchetto
 
         // Limite alzato a 300KB
-        int success = ext2_read_file((const char*)arg1, (char*)arg2, 300000, &actual_size);
+        char full[128];
+        abs_path((const char*)arg1, full);       // relativo alla cartella corrente
+        int success = ext2_read_file(full, (char*)arg2, 300000, &actual_size);
         
         if (success) {
             // Consegniamo il pacchetto con la grandezza esatta all'App
@@ -7565,41 +5838,9 @@ void syscall_handler(uint32_t sys_id, uint32_t arg1, uint32_t arg2, uint32_t arg
             if (arg3 != 0) *((uint32_t*)arg3) = 0; // CORRETTO: Usiamo arg3 direttamente
         }
         vfs_lock = 0; // Apriamo il lucchetto
-        process_table[current_pid].is_critical_io = 0; // ABBASSIAMO LO SCUDO
+        PROC(current_pid).is_critical_io = 0; // ABBASSIAMO LO SCUDO
     }
 
-    // ========================================================
-    // SYSCALL 11: LEGGI TESTO DA ELEMENTO GUI
-    // ========================================================
-    else if (sys_id == 11) {
-        int element_idx = arg1;
-        char* dest_buffer = (char*)arg2;
-        int target_win_id = (int)arg3; // NUOVO: Leggiamo l'ID della finestra
-
-        if (current_pid > 0) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-            
-            // Verifichiamo il proprietario e l'indice
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid && element_idx >= 0 && element_idx < windows[win_id].ui_count) {
-                
-                // Peschiamo l'elemento grafico corretto dalla Display List
-                gui_element_t* el = &windows[win_id].ui_elements[element_idx];
-                
-                // Copiamo il testo (max 15 caratteri) nel buffer dell'app
-                int t = 0;
-                while (el->text[t] != '\0' && t < 255) {
-                    dest_buffer[t] = el->text[t];
-                    t++;
-                }
-                dest_buffer[t] = '\0'; // Chiudiamo sempre la stringa in modo sicuro
-                
-            } else {
-                // Errore: Indice non valido, restituiamo una stringa vuota per evitare crash
-                dest_buffer[0] = '\0';
-            }
-        }
-    }
 
     // ========================================================
     // SYSCALL 12: RIPRODUCI AUDIO WAA (48kHz Stereo)
@@ -7618,172 +5859,28 @@ void syscall_handler(uint32_t sys_id, uint32_t arg1, uint32_t arg2, uint32_t arg
     // ========================================================
     else if (sys_id == 13) {
         if (current_pid > 0) {
-            // Finestre, memoria e taskbar: pensa a tutto close_app()
+            // Il codice d'uscita resta per chi lo aspetta con wait
+            PROC(current_pid).exit_code = (int)arg1;
+            // Memoria, superfici e flussi: pensa a tutto close_app()
             kill_process();
         }
     }
     
-    // ========================================================
-    // SYSCALL 14: CREA FINESTRA FIGLIA (Multi-Window)
-    // ========================================================
-    else if (sys_id == 14) {
-        char* title = (char*)arg1;
-        // Spacchettiamo Larghezza e Altezza che l'App ci manderà compattati in un solo numero
-        int req_w = (arg2 & 0xFFFF);
-        int req_h = (arg2 >> 16) & 0xFFFF;
-        int* out_win_id = (int*)arg3;
-        
-        if (current_pid > 0) {
-            int parent_win = process_table[current_pid].linked_window;
-            int start_x = 100; int start_y = 100;
-            
-            if (parent_win >= 0 && windows[parent_win].active) {
-                start_x = windows[parent_win].x + 30; // Offset diagonale
-                start_y = windows[parent_win].y + 30;
-            }
-            
-            // Creiamo la finestra assegnandola al PROCESSO ATTUALE!
-            int new_win = open_window(WIN_TYPE_APP_GUI, title, start_x, start_y, req_w, req_h, current_pid);
-            
-            // Consegniamo l'Handle (ID Finestra) all'app scrivendolo nel suo puntatore!
-            if (out_win_id != 0) *out_win_id = new_win; 
-            
-            refresh_requested = 1;
-        }
-    }
-    // ========================================================
-    // SYSCALL 15: STATUS FINESTRA (E' ancora viva?)
-    // ========================================================
-    else if (sys_id == 15) {
-        int win_id = (int)arg1;
-        int* is_active = (int*)arg2;
-        if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-            *is_active = windows[win_id].active;
-        } else {
-            *is_active = 0;
-        }
-    }
-
-    // ========================================================
-    // SYSCALL 16: IMPOSTA DIMENSIONE INIZIALE/BASE FINESTRA
-    // ========================================================
-    else if (sys_id == 16) {
-        int req_w = (int)arg1;
-        int req_h = (int)arg2;
-        int target_win_id = (int)arg3;
-        
-        if (current_pid > 0) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-            
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                windows[win_id].base_w = req_w;
-                windows[win_id].base_h = req_h;
-                // Il minimo resta quello dello sviluppatore, se c'e': la misura
-                // d'apertura non deve sovrascriverlo, qualunque sia l'ordine in cui
-                // l'app chiama le due funzioni.
-                if (windows[win_id].dev_min_w > 0) {
-                    windows[win_id].min_w = windows[win_id].dev_min_w;
-                    windows[win_id].min_h = windows[win_id].dev_min_h;
-                } else {
-                    windows[win_id].min_w = req_w;
-                    windows[win_id].min_h = req_h;
-                }
-                windows[win_id].w = (req_w > windows[win_id].min_w) ? req_w : windows[win_id].min_w;
-                windows[win_id].h = (req_h > windows[win_id].min_h) ? req_h : windows[win_id].min_h;
-                
-                // Rende visibile la finestra se l'app imposta subito la dimensione
-                windows[win_id].is_initializing = 0; 
-                
-                // Ricalcoliamo istantaneamente la centratura
-                windows[win_id].x = (fb_width - req_w) / 2;
-                windows[win_id].y = (fb_height - 30 - req_h) / 2;
-                if (windows[win_id].x < 0) windows[win_id].x = 0;
-                if (windows[win_id].y < 0) windows[win_id].y = 0;
-            }
-            refresh_requested = 1;
-        }
-    }
 
 
-    // --- SYSCALL 20 / 22: scrive / accoda testo in un'area multilinea ---
-    // arg1 = indice dell'area, arg2 = testo, arg3 = finestra.
-    // La 20 sostituisce tutto il contenuto, la 22 aggiunge in fondo e fa
-    // scorrere la vista fino alla fine: e' quella adatta a una risposta che
-    // arriva a pezzi, come quella di un modello linguistico.
-    else if (sys_id == 20 || sys_id == 22) {
-        int ti = (int)(arg1 & 0xFF);
-        const char* src = (const char*)arg2;
-        int target_win_id = (int)arg3;
-
-        if (current_pid > 0 && src && ti < TA_MAX) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                textarea_t* ta = &windows[win_id].ta[ti];
-                if (!ta->buf) ta_alloc(ta);
-                if (ta->buf) {
-                    if (sys_id == 20) {
-                        ta->len = 0;
-                        ta->cursor = 0;
-                        ta->scroll = 0;
-                    }
-                    ta_append_text(ta, src);    // UTF-8 dell'app -> Latin-1
-                    ta->buf[ta->len] = '\0';
-                    if (sys_id == 22) {
-                        ta->cursor = ta->len;
-                        ta->scroll = 1 << 20;   // il disegno la riporta all'ultima pagina
-                    }
-                    ta->version++;
-                    refresh_requested = 1;
-                }
-            }
-        }
-    }
-
-    // --- SYSCALL 21: legge il testo di un'area multilinea ---
-    // arg1 = indice | (spazio disponibile << 8), arg2 = destinazione, arg3 = finestra
-    else if (sys_id == 21) {
-        int ti  = (int)(arg1 & 0xFF);
-        int max = (int)(arg1 >> 8);
-        char* dst = (char*)arg2;
-        int target_win_id = (int)arg3;
-
-        if (current_pid > 0 && dst && max > 0 && ti < TA_MAX) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                textarea_t* ta = &windows[win_id].ta[ti];
-                int n = 0;
-                if (ta->buf)
-                    for (; n < ta->len && n < max - 1; n++) dst[n] = ta->buf[n];
-                dst[n] = '\0';
-            }
-        }
-    }
-
-    // --- SYSCALL 23: stato del robottino per questa finestra ---
-    // arg1 = puntatore a int dove scrivere lo stato, arg3 = finestra
+    // --- SYSCALL 23: stato del robottino per questa app ---
+    // arg1 = puntatore a int dove scrivere lo stato (arg3, la finestra, non
+    // conta piu': il robottino sta su un'app, lo dice il desktop)
     else if (sys_id == 23) {
         int* out = (int*)arg1;
-        int target_win_id = (int)arg3;
 
         robot_tick();   // la richiesta avanza mentre l'app osserva
 
         if (current_pid > 0 && out) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                if (!robot_permesso(win_id))                       *out = ROBOT_ASSENTE;
-                else if (robot_state == ROBOT_PENSA && robot_win == win_id) *out = ROBOT_PENSA;
-                else if (robot_state == ROBOT_PENSA)               *out = ROBOT_ERRORE;
-                else                                               *out = ROBOT_PRONTO;
-            } else {
-                *out = ROBOT_ASSENTE;
-            }
+            if (!robot_permesso(current_pid))                             *out = ROBOT_ASSENTE;
+            else if (robot_state == ROBOT_PENSA && robot_pid == current_pid) *out = ROBOT_PENSA;
+            else if (robot_state == ROBOT_PENSA)                          *out = ROBOT_ERRORE;
+            else                                                          *out = ROBOT_PRONTO;
         }
     }
 
@@ -7791,30 +5888,24 @@ void syscall_handler(uint32_t sys_id, uint32_t arg1, uint32_t arg2, uint32_t arg
     // arg1 = testo della domanda
     // arg2 = puntatore a int: in entrata l'indice dell'area in cui scrivere la
     //        risposta, in uscita 1 se la richiesta e' stata accettata
-    // arg3 = finestra
+    // arg3 = finestra (non conta piu')
     else if (sys_id == 24) {
         const char* prompt = (const char*)arg1;
         int* io = (int*)arg2;
-        int target_win_id = (int)arg3;
 
         if (current_pid > 0 && io) {
             int area = *io;
             *io = 0;
 
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (prompt && area >= 0 && area < TA_MAX &&
-                win_id >= 0 && win_id < MAX_WINDOWS &&
-                windows[win_id].owner_pid == current_pid &&
-                robot_permesso(win_id) && robot_state != ROBOT_PENSA) {
+            if (prompt && area >= 0 &&
+                robot_permesso(current_pid) && robot_state != ROBOT_PENSA) {
 
                 int n = 0;
                 while (prompt[n] && n < ROBOT_PROMPT_MAX) { robot_prompt[n] = prompt[n]; n++; }
                 robot_prompt[n] = '\0';
 
                 if (n > 0) {
-                    robot_win = win_id;
+                    robot_pid = current_pid;
                     robot_area = area;
                     robot_state = ROBOT_PENSA;
                     robot_t0 = system_ticks;
@@ -7824,112 +5915,135 @@ void syscall_handler(uint32_t sys_id, uint32_t arg1, uint32_t arg2, uint32_t arg
                     robot_build_request(robot_prompt);
                     tcp_connect(net_gw_ip, ROBOT_PORT);
                     *io = 1;
-                    refresh_requested = 1;
                 }
             }
         }
     }
 
-    // --- SYSCALL 19: dimensione minima scelta dallo sviluppatore ---
-    else if (sys_id == 19) {
-        int req_w = (int)arg1;
-        int req_h = (int)arg2;
-        int target_win_id = (int)arg3;
-
-        if (current_pid > 0) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                // Pavimento di sistema: sotto questa misura la barra del titolo
-                // non conterrebbe nemmeno i tre comandi della finestra.
-                if (req_w < 120) req_w = 120;
-                if (req_h < 60)  req_h = 60;
-
-                windows[win_id].dev_min_w = req_w;
-                windows[win_id].dev_min_h = req_h;
-                windows[win_id].min_w = req_w;
-                windows[win_id].min_h = req_h;
-
-                // Se la finestra e' gia' piu' piccola del nuovo minimo, si allarga
-                if (windows[win_id].w < req_w) windows[win_id].w = req_w;
-                if (windows[win_id].h < req_h) windows[win_id].h = req_h;
-                refresh_requested = 1;
-            }
-        }
-    }
-
-    // --- SYSCALL 17: dichiara un menu della barra superiore ---
-    // L'app rimanda gli stessi menu a ogni fotogramma, sempre allo stesso
-    // indice: cosi' non serve azzerarli, e la barra non sfarfalla nell'istante
-    // fra la pulizia e la ridichiarazione.
-    else if (sys_id == 17) {
-        typedef struct { char title[24]; int item_count; char items[8][32]; } menu_pkt_t;
-        menu_pkt_t* pkt = (menu_pkt_t*)arg1;
-        int target_win_id = (int)arg2;
-        int slot = (int)arg3;
-
-        if (current_pid > 0 && pkt && slot >= 0 && slot < 6) {
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                window_t* w = &windows[win_id];
-                utf8_to_latin1(w->menu_titles[slot], 24, pkt->title, 24);
-
-                int n = pkt->item_count;
-                if (n < 0) n = 0;
-                if (n > 8) n = 8;
-                w->menu_item_count[slot] = n;
-                for (int i = 0; i < n; i++) {
-                    utf8_to_latin1(w->menu_items[slot][i], 32, pkt->items[i], 32);
-                }
-                if (slot + 1 > w->menu_count) w->menu_count = slot + 1;
-            }
-        }
-    }
-
-    // --- SYSCALL 18: quale voce di menu e' stata scelta ---
-    else if (sys_id == 18) {
-        int target_win_id = (int)arg1;
-        int* out = (int*)arg2;
-
-        if (current_pid > 0 && out) {
-            *out = -1;
-            int win_id = target_win_id;
-            if (win_id <= 0) win_id = process_table[current_pid].linked_window;
-
-            if (win_id >= 0 && win_id < MAX_WINDOWS && windows[win_id].owner_pid == current_pid) {
-                if (windows[win_id].menu_action > 0) {
-                    *out = windows[win_id].menu_action - 1;
-                    windows[win_id].menu_action = 0;   // letta una volta sola
-                }
-            }
-        }
-    }
 
     else {
-        print_term("ERRORE: Syscall sconosciuta chiamata dall'App.");
-        render_desktop(mouse_x, mouse_y, is_clicking);
+        print_term("ERROR: the app called an unknown syscall.");
     }
-    
 
+    // The caller may have ended during its own syscall: it killed the
+    // terminal it runs in, and the hangup took it too. There is nothing to
+    // go back to.
+    if (current_pid > 0 && !PROC(current_pid).active) app_wait_for_end();
 }
+// From isr128_syscall: the number in eax, the arguments in ebx, ecx, edx.
+// On the way out, a stop or a signal for the caller (it is about to go back
+// to user mode): stopping means giving up the CPU here until SIGCONT.
+static void syscall_body(regs_t* r);
+void syscall_entry(regs_t* r) {
+    k_take();
+    // Closed by another processor while this one waited for the lock
+    if (process_dead(current_pid)) app_wait_for_end();
+    syscall_body(r);
+    k_exit_to(r);
+}
+
+static void syscall_body(regs_t* r) {
+    int me = current_pid;
+    PROC(me).frame = r;
+    syscall_handler(r->eax, r->ebx, r->ecx, r->edx);
+    if (me <= 0 || !PROC(me).active || (r->cs & 3) != 3) return;
+    asm volatile("cli");
+    while (PROC(me).stop_pending || signals_ready(me)) {
+        if (signals_deliver(me, r)) {
+            if (!PROC(me).active) app_wait_for_end();
+            asm volatile("sti");
+            while (PROC(me).stopped) asm volatile("int $0x81");   // the scheduler skips us
+            asm volatile("cli");
+            continue;
+        }
+        break;                                   // a handler is set up (or nothing to run)
+    }
+}
+
 // --- IL PORTIERE ASSEMBLY (Wrapper Syscall) ---
 // Questa funzione intercetta l'hardware, prepara gli argomenti (arg3, arg2, arg1, sys_id)
 // chiama il nostro codice C, e poi torna all'App chiudendo la porta in modo sicuro
+// Every register is saved, as the timer does (regs_t): the program finds
+// them unchanged, and a signal can send it to its handler on the way back
 __attribute__((naked)) void isr128_syscall() {
     asm volatile(
-        "push %edx \n"            // arg3 
-        "push %ecx \n"            // arg2
-        "push %ebx \n"            // arg1
-        "push %eax \n"            // sys_id
-        "call syscall_handler \n" 
-        "add $16, %esp \n"        // 4 parametri * 4 byte = Pulisce 16 byte
-        "iret \n"                 
+        "pushal \n"
+        "push %ds \n"
+        "push %es \n"
+        "push %fs \n"
+        "push %gs \n"
+        "push %esp \n"            // the regs_t just made
+        "call syscall_entry \n"
+        "add $4, %esp \n"
+        "pop %gs \n"
+        "pop %fs \n"
+        "pop %es \n"
+        "pop %ds \n"
+        "popal \n"
+        "iret \n"
     );
 }
 
+
+// THE OTHER HARDWARE INTERRUPTS. Only the timer (IRQ 0) and the mouse
+// (IRQ 12) are unmasked in the PIC, but a real 8259 also sends "spurious"
+// interrupts: when a request goes away before the processor acknowledges
+// it, the PIC answers with IRQ 7 (the master) or IRQ 15 (the slave) anyway,
+// masked or not. QEMU almost never does; real PCs do, now and then. Before,
+// those vectors were empty: the processor raised an exception instead, and
+// the kernel closed whatever app happened to be running (the installer on
+// the Eee PC, 25-11-2026). Every IRQ now has a handler:
+//   - a spurious IRQ 7 or 15 is recognised by the PIC's in-service register
+//     (bit not set) and gets no EOI (the master still gets one for IRQ 15:
+//     the cascade did happen);
+//   - any other one (a device whose line is unmasked by mistake) gets its
+//     EOI and is ignored.
+// The first time each happens it goes into the kernel's log.
+static uint32_t irq_counts[16];
+
+static void irq_other(int irq);
+void irq_entry(int irq, regs_t* r) {
+    k_take();
+    irq_other(irq);
+    k_exit_to(r);
+}
+
+static void irq_other(int irq) {
+    int spurious = 0;
+    if (irq == 7 || irq == 15) {
+        uint16_t port = irq == 7 ? 0x20 : 0xA0;
+        outb(port, 0x0B);                            // read the in-service register
+        spurious = !(inb(port) & 0x80);
+    }
+    if (!spurious) {
+        if (irq >= 8) outb(0xA0, 0x20);
+        outb(0x20, 0x20);
+    } else if (irq == 15) {
+        outb(0x20, 0x20);
+    }
+    if (irq_counts[irq]++ == 0) {
+        char m[64] = "IRQ ";
+        int k = 4;
+        if (irq >= 10) m[k++] = '1';
+        m[k++] = (char)('0' + irq % 10);
+        const char* t = spurious ? ": spurious interrupt from the PIC (ignored)"
+                                 : ": unexpected interrupt (ignored)";
+        while (*t) m[k++] = *t++;
+        m[k] = '\0';
+        print_term(m);
+    }
+}
+
+// One entry per IRQ: its number to irq_other, the registers as they were
+#define IRQ_STUB(n) \
+    __attribute__((naked)) void isr_irq##n(void) { \
+        asm volatile("pushal \n push %ds \n push %es \n push %fs \n push %gs \n" \
+                     "mov $0x10, %ax \n mov %ax, %ds \n mov %ax, %es \n" \
+                     "push %esp \n push $" #n " \n call irq_entry \n add $8, %esp \n" \
+                     "pop %gs \n pop %fs \n pop %es \n pop %ds \n popal \n iret"); \
+    }
+IRQ_STUB(1) IRQ_STUB(2) IRQ_STUB(3) IRQ_STUB(4) IRQ_STUB(5) IRQ_STUB(6) IRQ_STUB(7)
+IRQ_STUB(8) IRQ_STUB(9) IRQ_STUB(10) IRQ_STUB(11) IRQ_STUB(13) IRQ_STUB(14) IRQ_STUB(15)
 
 // Compila una voce della rubrica
 void idt_set_gate(uint8_t num, uint32_t base, uint16_t sel, uint8_t flags) {
@@ -7960,15 +6074,31 @@ void init_idt() {
 
     // 3. Specializziamo le eccezioni più gravi coi nostri investigatori
     idt_set_gate(0, (uint32_t)isr0_divzero, current_cs, 0x8E);
+    idt_set_gate(2, (uint32_t)isr_nmi, current_cs, 0x8E);
+    idt_set_gate(8, (uint32_t)isr_generic_err, current_cs, 0x8E);
+    idt_set_gate(10, (uint32_t)isr_generic_err, current_cs, 0x8E);
+    idt_set_gate(11, (uint32_t)isr_generic_err, current_cs, 0x8E);
+    idt_set_gate(12, (uint32_t)isr_generic_err, current_cs, 0x8E);
+    idt_set_gate(17, (uint32_t)isr_generic_err, current_cs, 0x8E);
     idt_set_gate(13, (uint32_t)isr13_gpf, current_cs, 0x8E);
     idt_set_gate(14, (uint32_t)isr14_pfault, current_cs, 0x8E);
 
     idt_set_gate(32, (uint32_t)isr32_timer, current_cs, 0x8E); // IL TIMER (IRQ0)
+    idt_set_gate(0x81, (uint32_t)isr129_yield, current_cs, 0x8E);   // the kernel's yield (ring 0 only)
 
     idt_set_gate(44, (uint32_t)isr44_mouse, current_cs, 0x8E); // IL MOUSE (IRQ12)
+    // The other IRQs, 33-47: spurious or unexpected (see irq_other)
+    static void (* const others[16])(void) = {
+        0, isr_irq1, isr_irq2, isr_irq3, isr_irq4, isr_irq5, isr_irq6, isr_irq7,
+        isr_irq8, isr_irq9, isr_irq10, isr_irq11, 0, isr_irq13, isr_irq14, isr_irq15 };
+    for (int i = 1; i < 16; i++)
+        if (others[i]) idt_set_gate((uint8_t)(32 + i), (uint32_t)others[i], current_cs, 0x8E);
 
     // Flags 0xEE significa: "Presente, Eseguibile anche dal Ring 3 (User Mode)"
     idt_set_gate(128, (uint32_t)isr128_syscall, current_cs, 0xEE);
+    idt_set_gate(0xFF, (uint32_t)isr_spurious, current_cs, 0x8E);   // the local APIC's spurious interrupt
+    idt_set_gate(IPI_VECTOR, (uint32_t)isr_ipi, current_cs, 0x8E);  // between processors (PROCESSORS)
+    idt_set_gate(AP_TIMER_VECTOR, (uint32_t)isr_ap_timer, current_cs, 0x8E);
 
     // 4. MAGIA: Carichiamo la rubrica nel cuore del processore x86
     asm volatile("lidt %0" : : "m" (idtp));
@@ -7979,6 +6109,7 @@ void init_idt() {
 // ==========================================
 
 // Riprogrammiamo il centralinista degli Interrupt (PIC)
+static int boot_has(const char* word);   // the boot line (BOOT OPTIONS, below)
 void init_pic() {
     // 1. Inizializzazione (ICW1)
     outb(0x20, 0x11); outb(0xA0, 0x11);
@@ -8000,7 +6131,10 @@ void init_pic() {
     // Master: timer (bit 0) e cascata verso lo slave (bit 2), da cui passa il mouse.
     outb(0x21, 0xFA); // 11111010
     // Slave: solo il mouse, IRQ12 (bit 4). La tastiera resta in polling.
-    outb(0xA1, 0xEF); // 11101111
+    // "mouse=noirq" on the boot line leaves IRQ12 off too, as some virtual
+    // machines behave (UTM, 06-12-2026): the main loop then reads the mouse
+    // itself (see the main loop), and this is how that path is tested.
+    outb(0xA1, boot_has("mouse=noirq") ? 0xFF : 0xEF); // 11101111
 }
 
 // Accendiamo il Metronomo (PIT)
@@ -8041,42 +6175,6 @@ void sleep(uint32_t ms) {
     }
 }
 
-// ==========================================
-// MOTORE GRAFICO FASE DI BOOT
-// ==========================================
-int boot_cursor_y = 20;
-
-// Stampa un messaggio bianco
-void print_boot(const char* msg) {
-    draw_string(msg, 10, boot_cursor_y, 0xFFFFFFFF, 1); // Scale 1 (Normale)
-    boot_cursor_y += 14;                                // Interlinea ridotta per Scale 1
-    swap_buffers(); 
-    
-    // RITARDO TRIPLICATO per una lettura umana
-    for(volatile int d = 0; d < 50000000; d++); 
-}
-
-// Stampa un successo [ OK ] in verde
-void print_boot_ok(const char* msg) {
-    draw_string("[ OK ]", 10, boot_cursor_y, 0xFF00FF00, 1); // Scale 1
-    draw_string(msg, 80, boot_cursor_y, 0xFFCCCCCC, 1);      // Scale 1
-    boot_cursor_y += 14;
-    swap_buffers();
-    
-    // RITARDO TRIPLICATO!
-    for(volatile int d = 0; d < 30000000; d++); 
-}
-
-// Stampa un errore [FAIL] in rosso
-void print_boot_err(const char* msg) {
-    draw_string("[FAIL]", 10, boot_cursor_y, 0xFFFF0000, 1); // Scale 1
-    draw_string(msg, 80, boot_cursor_y, 0xFFFF0000, 1);      // Scale 1
-    boot_cursor_y += 14;
-    swap_buffers();
-    
-    for(volatile int d = 0; d < 80000000; d++); 
-}
-
 
 // ============================================================================
 // RETE: comandi di prova
@@ -8098,14 +6196,14 @@ static int net_put_mac(char* s, int k, const uint8_t* m) {
 }
 
 void net_report(void) {
-    if (!net_drv) { print_term("Rete: nessun driver caricato."); return; }
+    if (!net_drv) { print_term("Network: no driver loaded."); return; }
 
     uint8_t m[6];
     net_drv->get_mac(m);
 
     char s[64];
     int k = 0;
-    const char* a = "Rete: RTL8139, MAC ";
+    const char* a = "Network: RTL8139, MAC ";
     while (*a) s[k++] = *a++;
     k = net_put_mac(s, k, m);
     a = ", IRQ ";
@@ -8119,7 +6217,7 @@ void net_report(void) {
 // Il primo pacchetto verso il mondo esterno: una richiesta ARP in broadcast,
 // "chi ha l'indirizzo 10.0.2.2?". Nella rete virtuale di QEMU risponde il Mac.
 void net_arping(void) {
-    if (!net_drv) { print_term("Rete: nessun driver caricato."); return; }
+    if (!net_drv) { print_term("Network: no driver loaded."); return; }
 
     uint8_t m[6];
     net_drv->get_mac(m);
@@ -8136,8 +6234,8 @@ void net_arping(void) {
     for (int i = 0; i < 6; i++) f[32 + i] = 0;                       // MAC cercato: ignoto
     f[38] = 10; f[39] = 0; f[40] = 2; f[41] = 2;                     // IP cercato
 
-    if (!net_drv->send(f, sizeof(f))) { print_term("ARP: invio fallito."); return; }
-    print_term("ARP: chi ha 10.0.2.2? Richiesta inviata.");
+    if (!net_drv->send(f, sizeof(f))) { print_term("ARP: send failed."); return; }
+    print_term("ARP: who has 10.0.2.2? Request sent.");
 
     // Attesa della risposta, al massimo due secondi
     static uint8_t buf[1600];
@@ -8149,7 +6247,7 @@ void net_arping(void) {
             buf[28] == 10 && buf[29] == 0 && buf[30] == 2 && buf[31] == 2) {
             char s[64];
             int k = 0;
-            const char* a = "ARP: 10.0.2.2 risponde da ";
+            const char* a = "ARP: 10.0.2.2 answers from ";
             while (*a) s[k++] = *a++;
             k = net_put_mac(s, k, &buf[22]);
             s[k] = '\0';
@@ -8157,7 +6255,7 @@ void net_arping(void) {
             return;
         }
     }
-    print_term("ARP: nessuna risposta entro 2 secondi.");
+    print_term("ARP: no answer within 2 seconds.");
 }
 
 
@@ -8627,16 +6725,16 @@ void net_poll(void) {
 // "Connection: close" chiede al server di chiudere appena ha finito: cosi'
 // sappiamo che la risposta e' completa senza doverne interpretare la lunghezza.
 void net_http_test(void) {
-    if (!net_drv) { print_term("Rete: nessun driver caricato."); return; }
+    if (!net_drv) { print_term("Network: no driver loaded."); return; }
 
-    if (!tcp_connect(net_gw_ip, 11434)) { print_term("http: connessione non avviata."); return; }
-    print_term("http: connessione a 10.0.2.2:11434 ...");
+    if (!tcp_connect(net_gw_ip, 11434)) { print_term("http: connection not started."); return; }
+    print_term("http: connecting to 10.0.2.2:11434 ...");
 
     uint32_t t0 = system_ticks;
     while (system_ticks - t0 < 300 && tcp_state() == TCP_ATTESA) { net_poll(); }
 
     if (tcp_state() != TCP_APERTA) {
-        print_term("http: nessuna risposta (Ollama e' in esecuzione sul Mac?)");
+        print_term("http: no answer (is Ollama running on the Mac?)");
         return;
     }
 
@@ -8650,7 +6748,7 @@ void net_http_test(void) {
     while (system_ticks - t0 < 1000 && tcp_state() == TCP_APERTA) { net_poll(); }
 
     int n = tcp_rx_size();
-    if (n <= 0) { print_term("http: nessun dato ricevuto."); return; }
+    if (n <= 0) { print_term("http: no data received."); return; }
 
     // Stampa la risposta riga per riga, saltando i ritorni a capo
     const char* d = tcp_rx_data();
@@ -8674,7 +6772,7 @@ void net_http_test(void) {
 // secondi. E' l'unico punto bloccante, ed e' accettabile perche' lo chiede
 // l'utente dal terminale.
 void net_ping(void) {
-    if (!net_drv) { print_term("Rete: nessun driver caricato."); return; }
+    if (!net_drv) { print_term("Network: no driver loaded."); return; }
     net_my_mac_load();
 
     // Prima serve l'indirizzo fisico del destinatario
@@ -8682,7 +6780,7 @@ void net_ping(void) {
         net_send_arp(1, net_gw_ip, 0);
         uint32_t t = system_ticks;
         while (system_ticks - t < 100 && !arp_lookup(net_gw_ip)) net_poll();
-        if (!arp_lookup(net_gw_ip)) { print_term("ping: 10.0.2.2 non risponde all'ARP."); return; }
+        if (!arp_lookup(net_gw_ip)) { print_term("ping: 10.0.2.2 does not answer ARP."); return; }
     }
 
     uint8_t echo[40];
@@ -8697,19 +6795,19 @@ void net_ping(void) {
 
     ping_ok = 0;
     ping_t0 = system_ticks;
-    if (!net_send_ip(net_gw_ip, 1, echo, 40)) { print_term("ping: invio fallito."); return; }
+    if (!net_send_ip(net_gw_ip, 1, echo, 40)) { print_term("ping: send failed."); return; }
 
     while (system_ticks - ping_t0 < 200 && !ping_ok) net_poll();
 
-    if (!ping_ok) { print_term("ping: nessuna risposta da 10.0.2.2."); return; }
+    if (!ping_ok) { print_term("ping: no answer from 10.0.2.2."); return; }
 
     char s[64];
     int k = 0;
-    const char* a = "ping: risposta da 10.0.2.2 in ";
+    const char* a = "ping: answer from 10.0.2.2 in ";
     while (*a) s[k++] = *a++;
     uint32_t ms = ping_ticks * 10;                // il timer batte ogni 10 ms
     if (ms == 0) {
-        const char* b = "meno di 10 ms";
+        const char* b = "less than 10 ms";
         while (*b) s[k++] = *b++;
     } else {
         char d[12];
@@ -8726,193 +6824,20 @@ void net_ping(void) {
 // KERNEL (MAIN)
 // ==========================================
 
-// ============================================================================
-// MENU PRINCIPALE: lettura delle app, avvio, tastiera, click, spegnimento
-// ============================================================================
-// Legge da /apps i file .edxi e li mette in ordine alfabetico nel menu.
-// E' lo stesso codice che prima usava il sottomenu Applications.
-static void start_menu_load_apps(window_t* win) {
-    win->t_len = 0; // Usiamo t_len per contare le app
-    uint8_t sector_buffer[1024] = {0};
-
-    // 3. LETTURA DISCO ALLA RICERCA DEGLI .EDXI NELLA CARTELLA /apps
-    uint32_t apps_inode_num = ext2_resolve_path("/apps");
-    if (apps_inode_num > 0) {
-        ext2_inode_t apps_inode = ext2_get_inode_struct(apps_inode_num);
-        if ((apps_inode.i_mode & 0xF000) == 0x4000) { // È davvero una cartella?
-            
-            
-            // Leggiamo i dati della directory /apps
-            if (ata_read_sector(apps_inode.i_block[0] * 2, sector_buffer) && 
-                ata_read_sector((apps_inode.i_block[0] * 2) + 1, sector_buffer + 512)) {
-                
-                uint32_t offset = 0;
-                while (offset < 1024) { 
-                    ext2_dir_entry_t entry; uint8_t* edst = (uint8_t*)&entry;
-                    for(size_t j = 0; j < sizeof(ext2_dir_entry_t); j++) edst[j] = sector_buffer[offset + j];
-                    if (entry.inode == 0 || entry.rec_len == 0) break;
-
-                    char filename[256];
-                    for (int k = 0; k < entry.name_len; k++) filename[k] = sector_buffer[offset + 8 + k];
-                    
-                    // Filtriamo solo i file .edxi
-                    int len = entry.name_len;
-                    if (len >= 5 && filename[len-5] == '.' && filename[len-4] == 'e' && filename[len-3] == 'd' && filename[len-2] == 'x' && filename[len-1] == 'i') {
-                        filename[len-5] = '\0';
-                        int f=0;
-                        while(filename[f] && f < 149) {
-                            win->t_history[win->t_len][f] = filename[f];
-                            f++;
-                        }
-                        win->t_history[win->t_len][f] = '\0';
-                        win->t_len++;
-                        if (win->t_len >= TERM_MAX_ROWS) break; 
-                    }
-                    offset += entry.rec_len;
-                }
-            }
-        }
-    }
-
-    // 4. ORDINAMENTO ALFABETICO (Bubble Sort Integrato e Formattato)
-    int count = win->t_len;
-    for (int m = 0; m < count - 1; m++) {
-        for (int n = 0; n < count - m - 1; n++) {
-            int cmp = 0; int c = 0;
-            while(win->t_history[n][c] && win->t_history[n+1][c]) {
-                if (win->t_history[n][c] > win->t_history[n+1][c]) { cmp = 1; break; }
-                if (win->t_history[n][c] < win->t_history[n+1][c]) { cmp = -1; break; }
-                c++;
-            }
-            if (cmp == 0 && win->t_history[n][c] != '\0' && win->t_history[n+1][c] == '\0') cmp = 1;
-
-            if (cmp > 0) { // Scambio testuale
-                char temp[150]; 
-                int k = 0;
-                
-                while((temp[k] = win->t_history[n][k]) != '\0') {
-                    k++;
-                }
-                temp[k] = '\0';
-                
-                k = 0; 
-                while((win->t_history[n][k] = win->t_history[n+1][k]) != '\0') {
-                    k++;
-                }
-                win->t_history[n][k] = '\0';
-                
-                k = 0; 
-                while((win->t_history[n+1][k] = temp[k]) != '\0') {
-                    k++;
-                }
-                win->t_history[n+1][k] = '\0';
-            }
-        }
-    }
-}
-
-// Avvia un'applicazione dal suo file .edxi: la legge, le prepara la memoria,
-// apre la sua finestra e crea il processo. Prima questo codice stava dentro
-// il gestore dei click del sottomenu; ora lo puo' usare chiunque.
-static void launch_app(const char* target_file) {
-    // 3. IL LANCIO DELL'APP (Ora con Demand Paging)
-    uint32_t* app_pt = (uint32_t*)kmalloc(4096);
-
-    if (app_pt) {
-        // Puliamo la tabella
-        for(int k=0; k<1024; k++) app_pt[k] = 0;
-
-        uint32_t actual_size = 0;
-        void* temp_buffer = kmalloc(500000); // Buffer temporaneo per leggere il file
-        
-        if (temp_buffer && ext2_read_file(target_file, (char*)temp_buffer, 500000, &actual_size)) {
-            
-            // Quanti frame servono per l'eseguibile?
-            uint32_t frames_needed = (actual_size / 4096) + 1;
-            
-            // Allochiamo i frame fisici
-            for(uint32_t f = 0; f < frames_needed; f++) {
-                uint32_t phys_frame = pfa_alloc_frame();
-                app_pt[f] = phys_frame | 0x07; 
-                
-                uint8_t* dest = (uint8_t*)phys_frame; 
-                uint8_t* src = (uint8_t*)temp_buffer + (f * 4096);
-                for(int b = 0; b < 4096; b++) {
-                    if ((f * 4096 + b) < actual_size) {
-                        dest[b] = src[b];
-                    } else {
-                        dest[b] = 0; // AZZERIAMO LA CODA DEL FRAME
-                    }
-                }
-            }
-            
-            kfree(temp_buffer); // Finito, liberiamo la RAM temporanea del Kernel
-
-            uint8_t* mem_ptr = (uint8_t*)(app_pt[0] & 0xFFFFF000); 
-
-            int is_gui = 0;
-            int is_virtual = 0; 
-            uint32_t entry_offset = 0;
-            
-            // Controllo Header EDXI
-            if (mem_ptr[0] == 'E' && mem_ptr[1] == 'D' && mem_ptr[2] == 'X' && mem_ptr[3] == 'I') {
-                if (mem_ptr[4] == 1) is_gui = 1;
-                if (mem_ptr[5] == 1) is_virtual = 1; 
-                entry_offset = 16; 
-            } else {
-                print_term("ERRORE: File .edxi corrotto.");
-                for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                kfree(app_pt);
-                return;
-            }
-            
-            if (!is_virtual) {
-                print_term("SICUREZZA: App obsoleta (Ring 0). Esecuzione bloccata!");
-                for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                kfree(app_pt);
-                return;
-            }
-            
-            // Offset fisso Virtuale
-            void (*app_func)(void) = (void (*)(void))(0x40000000 + entry_offset);
-            
-            int new_pid = get_free_pid();
-            if (new_pid != -1) {
-                if (is_gui) {
-                    int app_win_id = open_window(WIN_TYPE_APP_GUI, target_file, 150, 150, 400, 300, new_pid);
-                    // FIX: Le app lanciate dal Menu non hanno finestre genitore! (ID = -1)
-                    create_process(app_func, app_win_id, app_pt, is_virtual, -1, new_pid); 
-                } else {
-                    int app_win_id = open_window(WIN_TYPE_TERMINAL, target_file, 200, 200, 500, 400, new_pid);
-                    create_process(app_func, app_win_id, app_pt, is_virtual, -1, new_pid);
-                }
-            } else {
-                print_term("ERRORE: Raggiunto il limite massimo di processi attivi.");
-                for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                kfree(app_pt);
-            }
-        } else {
-            print_term("Errore: Impossibile leggere il file.");
-            if (temp_buffer) kfree(temp_buffer);
-            kfree(app_pt);
-        }
-    } else {
-        print_term("Errore: Impossibile creare la Page Table!");
-    }
-}
-
-// Spegnimento. Su QEMU, Bochs e VirtualBox basta scrivere su una porta ACPI
-// nota. Su un PC vero servirebbe leggere le tabelle ACPI della macchina, che
-// il sistema ancora non sa fare: li' si mostra la classica schermata e si
-// ferma la CPU, e l'utente spegne con il pulsante.
+// Turning off. First the ACPI way, with what acpi_init read from the
+// firmware's tables (acpi.c): that is how a real PC turns itself off. If
+// that is not there, the well-known ports of the virtual machines. If we
+// are still here, the classic screen, and the CPU stops: the user turns the
+// computer off with the button.
 static void system_shutdown(void) {
-    outw(0x604, 0x2000);    // QEMU, macchine recenti
-    outw(0xB004, 0x2000);   // Bochs e QEMU piu' vecchi
+    acpi_poweroff();
+    outw(0x604, 0x2000);    // QEMU, recent machines
+    outw(0xB004, 0x2000);   // Bochs and older QEMU
     outw(0x4004, 0x3400);   // VirtualBox
 
-    // Se siamo ancora qui, la macchina non si e' spenta da sola
+    // Still here: the machine did not turn itself off
     for (int i = 0; i < fb_width * fb_height; i++) backbuffer[i] = 0xFF000000;
-    const char* msg = "Ora puoi spegnere il computer.";
+    const char* msg = "You can now turn off the computer.";
     int tw = get_prop_string_width_bold(msg);
     draw_prop_string_bold(msg, (fb_width - tw) / 2, fb_height / 2 - 8, 0xFFF5A623);
     swap_buffers();
@@ -8920,139 +6845,381 @@ static void system_shutdown(void) {
     while (1) asm volatile("hlt");
 }
 
-// Il menu principale aperto, se c'e'
-static int start_menu_find(void) {
-    for (int m = 0; m < MAX_WINDOWS; m++)
-        if (windows[m].active && windows[m].type == WIN_TYPE_START_MENU) return m;
-    return -1;
+
+// Riga di comando di avvio (multiboot, campo cmdline): in QEMU arriva da
+// -append. Si copia subito, prima che qualcuno riusi la memoria bassa.
+static char boot_cmdline[128];
+
+
+static void boot_read_cmdline(uint32_t magic, uint32_t mbi) {
+    boot_cmdline[0] = '\0';
+    if (magic != 0x2BADB002 || mbi == 0) return;     // non avviati da multiboot
+    uint32_t flags = *(uint32_t*)mbi;
+    if (!(flags & 0x04)) return;                      // bit 2: c'e' la cmdline
+    const char* src = (const char*)*(uint32_t*)(mbi + 16);
+    int i = 0;
+    while (src[i] && i < (int)sizeof(boot_cmdline) - 1) { boot_cmdline[i] = src[i]; i++; }
+    boot_cmdline[i] = '\0';
 }
 
-static void start_menu_close(void) {
-    for (int m = 0; m < MAX_WINDOWS; m++)
-        if (windows[m].type == WIN_TYPE_START_MENU || windows[m].type == WIN_TYPE_APP_MENU)
-            windows[m].active = 0;
-    sm_exit_armed_until = 0;
-    sm_press = SM_PRESS_NONE;
-    refresh_requested = 1;
-}
-
-// Chiude il menu e avvia l'app numero idx dell'elenco
-static void start_menu_launch(window_t* win, int idx) {
-    char target_file[64];
-    int f = 0;
-    const char* prefix = "/apps/";
-    while (prefix[f]) { target_file[f] = prefix[f]; f++; }
-    for (int k = 0; win->t_history[idx][k] && f < 58; k++) target_file[f++] = win->t_history[idx][k];
-    target_file[f++] = '.'; target_file[f++] = 'e'; target_file[f++] = 'd';
-    target_file[f++] = 'x'; target_file[f++] = 'i';
-    target_file[f] = '\0';
-
-    start_menu_close();
-    launch_app(target_file);
-}
-
-// Tastiera, mentre il menu e' aperto: si scrive nella ricerca, Invio avvia
-// la prima app trovata, Esc chiude il menu
-static void start_menu_key(int sm, uint8_t sc) {
-    window_t* win = &windows[sm];
-    if (sc == 0x01) { start_menu_close(); return; }              // Esc
-
-    char c = scancode_to_ascii[sc];
-    int n = 0;
-    while (win->t_buffer[n]) n++;
-
-    if (c == '\b') {
-        if (n > 0) win->t_buffer[n - 1] = '\0';
-        win->t_scroll = 0;
-    } else if (c == '\n') {
-        if (sm_filter(win) > 0) { start_menu_launch(win, sm_hits[0]); return; }
-    } else if (c >= 32 && c <= 126 && n < SM_QUERY_MAX) {
-        win->t_buffer[n] = c;
-        win->t_buffer[n + 1] = '\0';
-        win->t_scroll = 0;
+// 1 se la riga di comando contiene la parola cercata (per esempio
+// "screen=bios")
+static int boot_has(const char* word) {
+    for (int i = 0; boot_cmdline[i]; i++) {
+        int k = 0;
+        while (word[k] && boot_cmdline[i + k] == word[k]) k++;
+        if (!word[k]) return 1;
     }
-    blink_counter = 0;
-    refresh_requested = 1;
+    return 0;
 }
 
-// Pressione dentro il menu. La barra di scorrimento risponde subito; per tutto
-// il resto ci si limita a ricordare cosa e' stato premuto, e il disegno lo
-// mostra scurito. L'azione vera avviene al rilascio, in start_menu_release().
-static void start_menu_click(int sm, int mouse_x, int mouse_y) {
-    window_t* win = &windows[sm];
-    int x = win->x, y = win->y;
-    int lx = x + SM_LIST_X;
+// ============================================================================
+// LA MEMORIA COME LA DESCRIVE GRUB
+// Il caricatore passa la mappa della memoria fisica (quali zone sono RAM e
+// quali sono riservate: BIOS, ACPI, schede) e i moduli che ha caricato (il
+// disco, disk.img). Tutto si copia subito, prima di toccare la memoria: le
+// informazioni di GRUB possono stare ovunque, anche dove andra' lo heap.
+// ============================================================================
+#define BOOT_MMAP_MAX 32
+typedef struct { uint32_t base, fine; uint32_t tipo; } boot_zona_t;   // [base, fine)
+static boot_zona_t boot_zone[BOOT_MMAP_MAX];
+static int boot_nzone = 0;
+static uint32_t boot_mem_upper_kb = 0;         // la RAM sopra 1 MB (flag bit 0)
 
-    int n = sm_filter(win);
-    int has_sb = (n > SM_ROWS);
-    int list_top = y + SM_ROW_Y, list_bot = list_top + SM_ROWS * SM_ROW_H;
+#define BOOT_MOD_MAX 4
+typedef struct { uint32_t inizio, fine; char nome[32]; } boot_modulo_t;
+static boot_modulo_t boot_moduli[BOOT_MOD_MAX];
+static int boot_nmoduli = 0;
 
-    if (has_sb && mouse_x >= lx + SM_LIST_W - 16 && mouse_x < lx + SM_LIST_W - 4 &&
-        mouse_y >= list_top && mouse_y < list_bot) {
-        // Barra di scorrimento: sopra la meta' sale di una pagina, sotto scende
-        win->t_scroll += (mouse_y < (list_top + list_bot) / 2) ? -SM_ROWS : SM_ROWS;
-        refresh_requested = 1;          // i limiti li rimette a posto il disegno
+static void boot_read_memory(uint32_t magic, uint32_t mbi) {
+    if (magic != 0x2BADB002 || mbi == 0) return;
+    uint32_t flags = *(uint32_t*)mbi;
+    if (flags & 0x01) boot_mem_upper_kb = *(uint32_t*)(mbi + 8);
+    if (flags & 0x40) {                         // bit 6: la mappa
+        uint32_t len = *(uint32_t*)(mbi + 44), addr = *(uint32_t*)(mbi + 48);
+        uint32_t p = addr;
+        while (p + 24 <= addr + len && boot_nzone < BOOT_MMAP_MAX) {
+            uint32_t size   = *(uint32_t*)p;    // non conta se stesso
+            uint32_t base   = *(uint32_t*)(p + 4),  base_hi = *(uint32_t*)(p + 8);
+            uint32_t lung   = *(uint32_t*)(p + 12), lung_hi = *(uint32_t*)(p + 16);
+            uint32_t tipo   = *(uint32_t*)(p + 20);
+            p += size + 4;
+            if (base_hi) continue;              // sopra i 4 GB: non ci arriviamo
+            uint32_t fine = (lung_hi || base + lung < base) ? 0xFFFFF000u : base + lung;
+            boot_zone[boot_nzone].base = base;
+            boot_zone[boot_nzone].fine = fine;
+            boot_zone[boot_nzone].tipo = tipo;  // 1 = RAM libera
+            boot_nzone++;
+        }
+    }
+    if (flags & 0x08) {                         // bit 3: i moduli
+        uint32_t n = *(uint32_t*)(mbi + 20), addr = *(uint32_t*)(mbi + 24);
+        for (uint32_t i = 0; i < n && boot_nmoduli < BOOT_MOD_MAX; i++) {
+            uint32_t* m = (uint32_t*)(addr + i * 16);
+            boot_modulo_t* d = &boot_moduli[boot_nmoduli++];
+            d->inizio = m[0];
+            d->fine = m[1];
+            const char* nm = (const char*)m[2];
+            int k = 0;
+            while (nm && nm[k] && k < 31) { d->nome[k] = nm[k]; k++; }
+            d->nome[k] = '\0';
+        }
+    }
+}
+
+static int boot_ram_usabile(void) { return boot_nzone > 0; }
+
+// La RAM installata, in MB: la fine della zona di RAM piu' alta (la mappa),
+// oppure 1 MB + mem_upper; 0 se GRUB non ha detto niente (allora il CMOS)
+static uint32_t boot_ram_mb(void) {
+    uint32_t top = 0;
+    for (int i = 0; i < boot_nzone; i++)
+        if (boot_zone[i].tipo == 1 && boot_zone[i].fine > top) top = boot_zone[i].fine;
+    if (top) return (top + 0xFFFFF) >> 20;
+    if (boot_mem_upper_kb) return 1 + boot_mem_upper_kb / 1024;
+    return 0;
+}
+
+// Segna le pagine di [a, b) libere (occupato 0) od occupate, solo dentro la
+// zona dell'allocatore
+static void pfa_segna(uint32_t a, uint32_t b, int occupato) {
+    uint32_t fine = pfa_start_addr + pfa_total_memory;
+    if (a < pfa_start_addr) a = pfa_start_addr;
+    if (b > fine) b = fine;
+    if (occupato) { a &= ~0xFFFu; b = (b + 0xFFF) & ~0xFFFu; }      // tutta la pagina
+    else          { a = (a + 0xFFF) & ~0xFFFu; b &= ~0xFFFu; }      // solo pagine intere
+    for (uint32_t x = a; x < b; x += 4096) {
+        uint32_t f = (x - pfa_start_addr) / 4096;
+        if (occupato) pfa_bitmap[f / 32] |= (1u << (f % 32));
+        else          pfa_bitmap[f / 32] &= ~(1u << (f % 32));
+    }
+}
+
+// Dopo init_pfa: liberate le zone di RAM della mappa, poi riservati i moduli
+static void boot_pfa_zone(void) {
+    for (int i = 0; i < boot_nzone; i++)
+        if (boot_zone[i].tipo == 1) pfa_segna(boot_zone[i].base, boot_zone[i].fine, 0);
+    for (int i = 0; i < boot_nzone; i++)        // una zona riservata dentro una libera vince
+        if (boot_zone[i].tipo != 1) pfa_segna(boot_zone[i].base, boot_zone[i].fine, 1);
+    for (int i = 0; i < boot_nmoduli; i++) pfa_segna(boot_moduli[i].inizio, boot_moduli[i].fine, 1);
+    pfa_riservati = 0;
+    for (uint32_t f = 0; f < pfa_max_frames; f++)
+        if (pfa_bitmap[f / 32] & (1u << (f % 32))) pfa_riservati++;
+}
+
+// Copia n byte da src a dst, anche se le due zone si sovrappongono
+static void boot_sposta(uint8_t* dst, const uint8_t* src, uint32_t n) {
+    if (dst < src) { for (uint32_t i = 0; i < n; i++) dst[i] = src[i]; }
+    else           { for (uint32_t i = n; i > 0; i--) dst[i - 1] = src[i - 1]; }
+}
+
+// GRUB mette i moduli subito dopo il kernel: li' andranno lo heap DMA (da 8
+// MB), lo heap (da 16 a 32 MB) e le pagine delle app, e il disco verrebbe
+// sovrascritto. Prima di tutto, quindi, ogni modulo si sposta in cima alla
+// RAM usabile sotto PFA_LIMITE (dove il kernel lo vede), e poi init_pfa non
+// lo dara' a nessuno. Restituisce 0 se un modulo non ha trovato posto.
+static int boot_sposta_moduli(void) {
+    int ok = 1;
+    uint32_t tetto = PFA_LIMITE;
+    // Senza mappa, una sola zona: da 1 MB a 1 MB + mem_upper
+    if (!boot_nzone && boot_mem_upper_kb) {
+        boot_zone[0].base = 0x100000;
+        boot_zone[0].fine = 0x100000 + boot_mem_upper_kb * 1024;
+        boot_zone[0].tipo = 1;
+        boot_nzone = 1;
+    }
+    for (int m = boot_nmoduli - 1; m >= 0; m--) {
+        boot_modulo_t* mod = &boot_moduli[m];
+        uint32_t size = mod->fine - mod->inizio;
+        uint32_t meglio = 0;
+        for (int i = 0; i < boot_nzone; i++) {
+            if (boot_zone[i].tipo != 1) continue;
+            uint32_t f = boot_zone[i].fine < tetto ? boot_zone[i].fine : tetto;
+            uint32_t b = boot_zone[i].base > pfa_start_addr ? boot_zone[i].base : pfa_start_addr;
+            if (f < size || f - size < b) continue;
+            uint32_t dst = (f - size) & ~0xFFFu;
+            if (dst >= b && dst > meglio) meglio = dst;
+        }
+        if (!meglio) { ok = 0; continue; }
+        if (meglio != mod->inizio)
+            boot_sposta((uint8_t*)meglio, (const uint8_t*)mod->inizio, size);
+        mod->inizio = meglio;
+        mod->fine = meglio + size;
+        tetto = meglio;                          // il prossimo va sotto
+    }
+    return ok;
+}
+
+// Il modulo con quel nome (per il disco: "disk.img"): 1 e la sua zona, 0 se
+// GRUB non l'ha caricato
+static int boot_modulo(const char* nome, uint32_t* inizio, uint32_t* fine) {
+    for (int i = 0; i < boot_nmoduli; i++) {
+        int k = 0;
+        while (nome[k] && boot_moduli[i].nome[k] == nome[k]) k++;
+        if (!nome[k] && !boot_moduli[i].nome[k]) {
+            *inizio = boot_moduli[i].inizio;
+            *fine = boot_moduli[i].fine;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// "screen=WxH" nella riga di comando: la misura per la scheda Bochs.
+// Any size from 640 x 480 to SCREEN_MAX.
+static void boot_schermo(int* w, int* h) {
+    const char* k = "screen=";
+    for (int i = 0; boot_cmdline[i]; i++) {
+        int j = 0;
+        while (k[j] && boot_cmdline[i + j] == k[j]) j++;
+        if (k[j]) continue;
+        const char* p = boot_cmdline + i + j;
+        int a = 0, b = 0;
+        while (*p >= '0' && *p <= '9') a = a * 10 + (*p++ - '0');
+        if (*p++ != 'x') return;
+        while (*p >= '0' && *p <= '9') b = b * 10 + (*p++ - '0');
+        if (a >= 640 && a <= SCREEN_MAX && b >= 480 && b <= SCREEN_MAX) { *w = a; *h = b; }
         return;
     }
-
-    sm_press = sm_target_at(win, mouse_x, mouse_y);
-    if (sm_press != SM_PRESS_NONE) refresh_requested = 1;
 }
 
-// Rilascio del tasto del mouse. La voce premuta si apre solo se il puntatore
-// e' ancora sopra di lei: chi si accorge di aver sbagliato puo' spostarsi
-// fuori prima di lasciare il tasto, e non succede nulla.
-static void start_menu_release(int mouse_x, int mouse_y) {
-    if (sm_press == SM_PRESS_NONE) return;
-    int pressed = sm_press;
-    sm_press = SM_PRESS_NONE;
-    refresh_requested = 1;              // la voce torna chiara
-
-    int sm = start_menu_find();
-    if (sm == -1) return;
-    window_t* win = &windows[sm];
-    if (sm_target_at(win, mouse_x, mouse_y) != pressed) return;
-
-    if (pressed >= 0) {
-        start_menu_launch(win, pressed);
-    } else if (pressed == SM_PRESS_TERMINAL) {
-        start_menu_close();
-        open_window(WIN_TYPE_TERMINAL, "Terminal", 150, 100, 500, 400, 0);
-        print_term("New session started...");
-    } else if (pressed == SM_PRESS_EXIT) {
-        // Il primo rilascio chiede conferma per tre secondi, il secondo spegne
-        if (system_ticks < sm_exit_armed_until) system_shutdown();
-        sm_exit_armed_until = system_ticks + 300;
+// The configuration files (config.c), right after the disk is mounted: the
+// computer's screen size (unless the boot line chose one with screen=...)
+// and the system's theme. dmesg says which computer and which file.
+static void config_at_boot(void) {
+    machine_detect();
+    char m[160], v[64];
+    int k = 0;
+    const char* a = "Machine: ";
+    while (*a) m[k++] = *a++;
+    for (a = machine_description(); *a && k < 100; ) m[k++] = *a++;
+    m[k] = '\0';
+    print_term(m);
+    k = 0;
+    a = "Its settings: ";
+    while (*a) m[k++] = *a++;
+    for (a = machine_config_file(); *a && k < 155; ) m[k++] = *a++;
+    m[k] = '\0';
+    print_term(m);
+    if (!boot_has("screen=") && config_get(CONFIG_MACHINE, "screen", v, sizeof(v))) {
+        int w = 0, h = 0;
+        const char* p = v;
+        while (*p >= '0' && *p <= '9') w = w * 10 + (*p++ - '0');
+        if (*p == 'x') { p++; while (*p >= '0' && *p <= '9') h = h * 10 + (*p++ - '0'); }
+        if (w && h && (w != fb_width || h != fb_height)) {
+            if (video_imposta(w, h) == 0) { draw_bootscreen_background(); print_term("Screen size from the computer's settings"); }
+            else print_term("WARNING: the screen size in the computer's settings is not available");
+        }
+    }
+    // The keyboard layout of this computer
+    if (config_get(CONFIG_MACHINE, "keyboard", v, sizeof(v)) && keymap_set(v) < 0)
+        print_term("WARNING: the keyboard layout in the computer's settings is unknown");
+    k = 0;
+    a = "Keyboard: ";
+    while (*a) m[k++] = *a++;
+    for (a = keymap_name(keymap_current()); *a && k < 100; ) m[k++] = *a++;
+    m[k] = '\0';
+    print_term(m);
+    if (config_get(CONFIG_SYSTEM, "theme", v, sizeof(v)) && v[0] == '/') {
+        int i = 0;
+        while (v[i] && i < 63) { current_theme[i] = v[i]; i++; }
+        current_theme[i] = '\0';
     }
 }
 
+// The main loop had nothing to do. If an app can run, it gets the rest of
+// the kernel's turn at once (int 0x81); if nobody can, the CPU sleeps until
+// the next interrupt (the timer, the mouse, the network card). Before, the
+// loop spun through its whole turn, every turn: a third of the CPU with the
+// desktop and one app open, and the mouse waiting behind it.
+static int idle_spin = 0;            // "idle=spin" on the boot line: the old way, to compare
+static uint32_t mouse_polled = 0;    // mouse bytes the main loop read itself (procdump)
+static uint8_t mouse_seen[16];       // the last mouse bytes, and the last packet (procdump)
+static uint32_t mouse_seen_n = 0;
+static int mouse_last_dx, mouse_last_dy, mouse_last_b, mouse_packets;
 
-void kernel_main(void) {
+// The main loop holds the kernel's lock while it works, and a spinlock is
+// not fair: letting it go for an instant and taking it back at the next
+// turn, the main loop always won, and a processor waiting in k_take for a
+// page fault or a syscall could wait for ever. In a UTM machine the mouse
+// sent bytes all the time with no IRQ 12, the main loop never rested, and
+// the desktop on the other processor stayed at "Preparing the desktop..."
+// (06-12-2026). So at every busy turn, if some processor is waiting, the
+// lock goes to it: the main loop waits (a bounded while) until another has
+// taken it, then queues for it like everyone else.
+static void kernel_share_lock(void) {
+    if (!klock_wanted) return;
+    asm volatile("cli");
+    k_drop();
+    for (int i = 0; i < 200000 && klock_wanted && !klock; i++) asm volatile("pause");
+    k_take();
+    asm volatile("sti");
+}
+
+static void kernel_rest(void) {
+    if (idle_spin) return;
+    // An app this processor could run (not one already running on another)
+    if (work_waiting()) {
+        asm volatile("int $0x81");
+        return;
+    }
+    // Asleep, the lock goes: the other processors may need the kernel.
+    // sti;hlt cannot be split by an interrupt: one that comes after the
+    // cli finds the processor already in hlt, and wakes it.
+    kernel_idle = 1;
+    cpus_k[0].halted = 1;
+    asm volatile("cli");
+    k_drop();
+    asm volatile("sti; hlt; cli");       // k_take with interrupts off (see k_take)
+    k_take();                            // the interrupt that woke us may have it already
+    asm volatile("sti");
+    cpus_k[0].halted = 0;
+    kernel_idle = 0;
+}
+
+// ----------------------------------------------------------------------------
+// A processor other than the first joins (from smp.c's ap_main, on its own
+// stack, interrupts off): its page directory (the kernel's part copied from
+// the first's, the apps' zone empty), its TSS, its idle slot, its timer.
+// Then this is its idle loop: an app to run, or sleep until an interrupt.
+// ----------------------------------------------------------------------------
+void ap_enter(int me) {
+    cpu_t* c = &cpus_k[me];
+    int idle = PID_IDLE + me;
+    for (int i = 0; i < 1024; i++) ap_pd[me][i] = page_directory[i];
+    for (int i = 0; i < USER_PDES; i++) ap_pd[me][USER_PDE0 + i] = 0;
+    asm volatile("mov %0, %%cr3" : : "r"(ap_pd[me]));
+    c->pd = ap_pd[me];
+    c->pid = idle;
+    c->space_pid = 0;
+    k_take();                            // the GDT and the tables are shared
+    ap_tss_load(me);
+    cur_tss = c->tss;
+    uint32_t esp;
+    asm volatile("mov %%esp, %0" : "=r"(esp));
+    PROC(idle).active = 1;
+    PROC(idle).on_cpu = me + 1;
+    PROC(idle).stack_base = (esp & ~0xFFFu) - PROC_STACK_SIZE + 4096;
+    const char* nm = "idle";
+    for (int k = 0; k < 5; k++) PROC(idle).name[k] = nm[k];
+    fpu_state_clean(idle);
+    asm volatile("frstor %0" : : "m"(PROC(idle).fpu));
+    c->online = 1;
+    cpus_up++;
+    smp_timer_start(AP_TIMER_VECTOR);
+    for (;;) {
+        if (work_waiting()) { asm volatile("int $0x81"); continue; }
+        c->halted = 1;
+        asm volatile("cli");
+        k_drop();
+        asm volatile("sti; hlt; cli");
+        k_take();
+        c->halted = 0;
+    }
+}
+
+// magic e mbi li passa boot.S: sono eax ed ebx come li lascia il caricatore
+void kernel_main(uint32_t magic, uint32_t mbi) {
+    serial_init();                      // the log on COM1 too, from the first line
+    boot_read_cmdline(magic, mbi);
+    idle_spin = boot_has("idle=spin");
+    // La memoria e i moduli di GRUB si leggono e si mettono al sicuro per
+    // primi, prima che lo heap e il resto scrivano sopra
+    boot_read_memory(magic, mbi);
+    int moduli_ok = boot_sposta_moduli();
     
 
-    // 1. Accendiamo SOLO la scheda video
-    init_graphics();
-    
-    // 2. Dipingiamo lo schermo di Azzurro per la Boot Screen Grafica
-    draw_bootscreen_background();
-    bootscreen_status("Avvio III-Millennium...");
+    // 1. Accendiamo SOLO la scheda video (o prendiamo quella accesa da GRUB)
+    init_graphics(magic, mbi);
+    video_init();                       // for now only the boot size: the drivers are on the disk
+    int video_al_pannello = 0;          // set once the video driver turns the panel's size on
 
     // --- FASE 1: MEMORIA ---
+    // (before drawing anything: the kernel's drawing buffers are made at the
+    // screen's size, which may be larger than the first heap, 29-11-2026)
     init_paging();
+    fb_write_combining();               // the screen's memory, fast to write (PAT)
     init_heap();
     init_dma_heap();
 
-    // Specchio per le dirty rectangles (3 MB dall'heap, non dalla zona DMA)
-    shadow_buffer = (uint32_t*)kmalloc(fb_width * fb_height * sizeof(uint32_t));
-
-    uint32_t detected_ram = detect_system_ram();
+    // La RAM: dalla mappa di GRUB; senza, dal CMOS (che pero' c'e' solo in
+    // QEMU e Bochs: su un PC vero quei registri dicono altro)
+    uint32_t detected_ram = boot_ram_mb();
+    if (!detected_ram) detected_ram = detect_system_ram();
     init_pfa(detected_ram);
-    bootscreen_status("Gestione Memoria e Paging... [OK]");
+    if (boot_ram_usabile()) boot_pfa_zone();
+    user_layout_init();                 // how big each app's space is (the devices' addresses)
+    screen_buffers(fb_width, fb_height);   // the drawing buffer and its mirror
+
+    // 2. Dipingiamo lo schermo di Azzurro per la Boot Screen Grafica
+    draw_bootscreen_background();
+    bootscreen_status("Starting III-Millennium...");
+    bootscreen_status("Memory and paging... [OK]");
 
     // --- FASE 2: CORE KERNEL ---
     init_gdt();
     init_idt();
-    bootscreen_status("Architettura x86 Protetta... [OK]");
+    bootscreen_status("x86 protected mode... [OK]");
 
     // --- FASE 3: HARDWARE E CONTROLLER ---
     mouse_init();
@@ -9065,2279 +7232,400 @@ void kernel_main(void) {
     // Registriamo il Kernel nello Scheduler per evitare crash, 
     // e accendiamo gli interrupt hardware fin da ora
     // =======================================================
-    process_table[0].active = 1;
-    process_table[0].linked_window = -1;
+    PROC(0).active = 1;
+    PROC(0).on_cpu = 1;         // on the first processor, holding the kernel lock
     asm volatile("sti"); 
 
     
-    bootscreen_status("Inizializzazione Periferiche I/O... [OK]");
+    bootscreen_status("I/O devices... [OK]");
 
-    // --- FASE 4: DISCO FISSO E FILE SYSTEM ---
-    if (ata_identify()) {
-        bootscreen_status("Rilevamento disco fisso IDE/ATA... [OK]");
-
-        if (ext2_mount()) {
-            // IL FILE SYSTEM E' MONTATO! ORA POSSIAMO CARICARE IL LOGO
-            if (load_bootscreen_logo()) {
-                draw_bootscreen_background(); // Ridisegna lo sfondo ma con il logo al centro
+    // --- PHASE 4: DISKS AND FILE SYSTEM ---
+    // The disk in memory first (GRUB's disk.img module), then the ATA disks
+    // ("disks=off" skips them: a way out for a controller that misbehaves),
+    // their partitions, and the root volume among them (root_choose)
+    uint32_t rd_start = 0, rd_end = 0;
+    if (boot_modulo("disk.img", &rd_start, &rd_end) && rd_end - rd_start >= 2048)
+        disk_add_ram((uint8_t*)rd_start, (rd_end - rd_start) / 512);
+    if (!boot_has("disks=off")) ata_probe_all();
+    for (int i = 0; i < disk_count; i++) part_scan(i);
+    root_choose();
+    if (root_disk >= 0) {
+        bootscreen_status(disks[root_disk].type == DISK_RAM ? "Disk in memory (disk.img from GRUB)... [OK]"
+                                                            : "Hard disk... [OK]");
+        if (ext2_mount(root_disk, root_start, root_sectors)) {
+            // The image in memory was written by tools on another computer:
+            // its free counters are checked against the bitmaps
+            if (disks[root_disk].type == DISK_RAM && ext2v_recount(&ext2_root))
+                print_term("ext2: free block and inode counters fixed");
+            // The video driver for this card (/system/drivers/video), as
+            // soon as the disk is there. On a laptop the BIOS often does not
+            // offer the panel's own size (the Eee PC: only 800x600,
+            // stretched): if the driver knows it, it is turned on now and the
+            // boot screen drawn again. "screen=bios" (an item of GRUB's menu)
+            // keeps the BIOS's mode: the way out if on a new machine the
+            // switch went wrong.
+            init_driver_api();
+            video_load_drivers();
+            if (video_drv && video_drv->panel_w && !boot_has("screen=bios") &&
+                (fb_width != video_drv->panel_w || fb_height != video_drv->panel_h) &&
+                video_imposta(video_drv->panel_w, video_drv->panel_h) == 0) {
+                video_al_pannello = 1;
+                draw_bootscreen_background();
             }
-            bootscreen_status("Montaggio File System Ext2... [OK]");
+            config_at_boot();
+            acpi_init();                // before any app: the tables may lie in the apps' zone
+            smp_init(!boot_has("smp=off"));   // the other processors, from the MADT
+#ifdef IRQ_TEST
+            asm volatile("int $0x27; int $0x2F; int $0x23");   // as the PIC would: spurious 7 and 15, an IRQ 3
+#endif
+            if (load_bootscreen_logo()) draw_bootscreen_background();
+            bootscreen_status("Mounting the ext2 file system... [OK]");
         } else {
-            bootscreen_status("ERRORE: Superblocco Ext2 non trovato!");
+            bootscreen_status("ERROR: ext2 superblock not found!");
         }
     } else {
-        bootscreen_status("ERRORE: Nessun Disco ATA Primario rilevato!");
+        bootscreen_status("ERROR: no disk with the system on it!");
     }
 
 
-    // Pausa di 2 secondi esatti
-    sleep(2000);
-    
-    bootscreen_status("Preparazione Interfaccia Grafica...");
-    
-    // 5 secondi esatti di attesa
-    sleep(5000);
+    // No more waiting on purpose (26-11-2026: 2 + 5 seconds of timers):
+    // this message stays on the screen while the desktop gets ready. The
+    // console that starts it does not show itself at boot (terminal.c,
+    // console_main), and the desktop shows its first frame only when it
+    // is complete: the boot screen goes when the desktop is really there.
+    bootscreen_status("Preparing the desktop...");
 
 
-    // PULIZIA RAM KERNEL: Il logo ha fatto il suo lavoro, svuotiamolo per non intasare l'Heap
-    if (bootscreen_logo_raw) {
-        kfree(bootscreen_logo_raw);
-        bootscreen_logo_raw = 0;
-    }
-
-
-    // ORA SIAMO PRONTI A LANCIARE IL DESKTOP
-    init_window_manager();
+    // (the logo's pixels stay: the boot screen is drawn again if the console
+    // has to start over, or the screen changes size before the desktop)
 
 
     // Prepariamo il "Dizionario" per i Moduli esterni
     init_driver_api();
 
-    
-
-    // Calcoliamo la posizione iniziale del mouse ORA che il sistema è sveglio
-    mouse_x = fb_width / 2;
-    mouse_y = fb_height / 2;
-
-    render_desktop(mouse_x, mouse_y, is_clicking);
-
-    uint8_t mouse_cycle = 0;
-    int8_t mouse_byte[3];
-
-    // Inizializza lo storico del terminale vuoto
-    for(int i=0; i<TERM_MAX_ROWS; i++) term_history[i][0] = '\0';
-
-
-    print_term("Inizializzazione Sistema Operativo completata.");
-    // --- CHECK HARDWARE DISCO ALL'AVVIO ---
-    if (ata_identify()) {
-        char boot_msg[100];
-        int idx = 0;
-        
-        char* lbl = "HDA Rilevato: ";
-        while(*lbl) boot_msg[idx++] = *lbl++;
-        char* mod = ata_drive_model;
-        while(*mod) boot_msg[idx++] = *mod++;
-        char* lbl2 = " (";
-        while(*lbl2) boot_msg[idx++] = *lbl2++;
-        char num_mb[32]; itoa(ata_drive_capacity_mb, num_mb);
-        char* n = num_mb; while(*n) boot_msg[idx++] = *n++;
-        char* lbl3 = " MB)";
-        while(*lbl3) boot_msg[idx++] = *lbl3++;
-        boot_msg[idx] = '\0';
-        
-        print_term(boot_msg);
-
-        // ========================================================
-        // MOUNT DEL FILE SYSTEM EXT2 (IL NUOVO PASSO)
-        // ========================================================
-        if (ext2_mount()) {
-            char mount_msg[100];
-            idx = 0;
-            char* m_lbl1 = "Ext2 Montato: "; while(*m_lbl1) mount_msg[idx++] = *m_lbl1++;
-            char num_bg[32]; itoa(ext2_total_groups, num_bg);
-            char* n_bg = num_bg; while(*n_bg) mount_msg[idx++] = *n_bg++;
-            char* m_lbl2 = " Block Groups attivi."; while(*m_lbl2) mount_msg[idx++] = *m_lbl2++;
-            mount_msg[idx] = '\0';
-            print_term(mount_msg);
-        } else {
-            print_term("ERRORE CRITICO: Impossibile montare il file system Ext2!");
-        }
-
-    } else {
-        print_term("ATTENZIONE: Nessun Disco ATA Primario rilevato!");
+    // I messaggi d'avvio vanno nel registro del kernel (comando dmesg)
+    print_term("Operating system started.");
+    {
+        // Lo schermo: misura e da dove viene
+        char m[96], n[16];
+        int k = 0;
+        const char* a = "Screen: ";
+        while (*a) m[k++] = *a++;
+        itoa((uint32_t)fb_width, n);  for (char* c = n; *c; c++) m[k++] = *c;
+        m[k++] = 'x';
+        itoa((uint32_t)fb_height, n); for (char* c = n; *c; c++) m[k++] = *c;
+        a = video_da_grub ? " from GRUB, at " : " QEMU Bochs card, at ";
+        while (*a) m[k++] = *a++;
+        itoa_hex((uint32_t)fb, n);    for (char* c = n; *c; c++) m[k++] = *c;
+        a = ", rows of ";
+        while (*a) m[k++] = *a++;
+        itoa((uint32_t)(fb_pitch ? fb_pitch : fb_width), n); for (char* c = n; *c; c++) m[k++] = *c;
+        a = " pixels";
+        while (*a) m[k++] = *a++;
+        m[k] = '\0';
+        print_term(m);
     }
-    // NUOVI NOMI DELLE VARIABILI PER NON ANDARE IN CONFLITTO CON IL BOOT
-    char term_ram_msg[64] = "RAM Fisica installata: ";
-    char term_ram_num[16]; itoa(detected_ram, term_ram_num);
-    int t_r_idx = 23; int t_rn = 0;
-    while(term_ram_num[t_rn]) term_ram_msg[t_r_idx++] = term_ram_num[t_rn++];
-    term_ram_msg[t_r_idx++] = ' '; term_ram_msg[t_r_idx++] = 'M'; term_ram_msg[t_r_idx++] = 'B'; term_ram_msg[t_r_idx] = '\0';
-    print_term(term_ram_msg);
-    /*
-    print_term("                                              "); //questo è un bel ricordo, dove tutto è iniziato
-    print_term("                                              ");
-    print_term("====     Ante-Millennium OS x86 v0.1      ====");
-    print_term("                                              ");
-    print_term("-    DISCLAIMER: versione sperimentale!      -");
-    print_term("                                              ");
-    print_term("--------- Canale YouTube 511break ------------");
-    print_term("                                              ");
-    print_term("Digita 'help' e premi Invio per la lista comandi.");
-    */
+    {
+        // Le misure possibili, e per una Intel i registri letti (per capire
+        // cosa succede su una macchina vera)
+        char m[100], n[16];
+        int k = 0;
+        if (video_al_pannello) print_term("Screen set to the panel size (screen=bios to avoid it)");
+        print_term(fb_page_flags ? "Screen memory: write-combining (PAT)" : "Screen memory: as the BIOS left it (no PAT)");
+        const char* a = video_drv ? "Video: " : "Video: no driver for this card, only the boot size: ";
+        while (*a) m[k++] = *a++;
+        if (video_drv) {
+            for (const char* c = video_drv->name; *c && k < 60; c++) m[k++] = *c;
+            a = ", sizes: ";
+            while (*a) m[k++] = *a++;
+        }
+        for (int i = 0; i < video_nmodi && k < 80; i++) {
+            if (i) m[k++] = ' ';
+            itoa((uint32_t)video_modi_w[i], n); for (char* c = n; *c; c++) m[k++] = *c;
+            m[k++] = 'x';
+            itoa((uint32_t)video_modi_h[i], n); for (char* c = n; *c; c++) m[k++] = *c;
+        }
+        m[k] = '\0';
+        print_term(m);
+        if (video_drv && video_drv->report) video_drv->report();   // the driver's own lines
+    }
+    for (int i = 0; i < storage_count; i++) print_term(storage_log[i]);
+    // Every disk and partition: what it is, how big, and whether it is
+    // the system's (the only one that can be written)
+    for (int i = 0; i < disk_count; i++) {
+        char m[100], n[16];
+        int k = 0;
+        const char* a = "Disk ";
+        while (*a) m[k++] = *a++;
+        itoa((uint32_t)i, n); for (char* c = n; *c; c++) m[k++] = *c;
+        m[k++] = ':'; m[k++] = ' ';
+        for (const char* c = disks[i].model; *c && k < 50; c++) m[k++] = *c;
+        m[k++] = ','; m[k++] = ' ';
+        itoa(disks[i].sectors / 2048, n); for (char* c = n; *c; c++) m[k++] = *c;
+        a = " MB";
+        while (*a) m[k++] = *a++;
+        if (disks[i].type == DISK_ATA) {
+            a = disks[i].channel == 0 ? (disks[i].slave ? ", primary slave" : ", primary master")
+                                     : (disks[i].slave ? ", secondary slave" : ", secondary master");
+            while (*a) m[k++] = *a++;
+        } else if (disks[i].type == DISK_AHCI) {
+            a = ", AHCI port ";
+            while (*a) m[k++] = *a++;
+            itoa((uint32_t)disks[i].ahci_index, n); for (char* c = n; *c; c++) m[k++] = *c;
+        }
+        a = (i == root_disk) ? (root_part < 0 ? ", system" : ", system on a partition") : ", read-only";
+        while (*a && k < 98) m[k++] = *a++;
+        m[k] = '\0';
+        print_term(m);
+        for (int q = 0; q < part_count; q++) {
+            if (parts[q].disk != i) continue;
+            k = 0;
+            m[k++] = ' '; m[k++] = ' ';
+            itoa((uint32_t)i, n); for (char* c = n; *c; c++) m[k++] = *c;
+            m[k++] = '.';
+            itoa((uint32_t)parts[q].number, n); for (char* c = n; *c; c++) m[k++] = *c;
+            a = ": type ";
+            while (*a) m[k++] = *a++;
+            itoa_hex(parts[q].type, n); for (char* c = n; *c; c++) m[k++] = *c;
+            m[k++] = ','; m[k++] = ' ';
+            itoa(parts[q].sectors / 2048, n); for (char* c = n; *c; c++) m[k++] = *c;
+            a = " MB from sector ";
+            while (*a) m[k++] = *a++;
+            itoa(parts[q].start, n); for (char* c = n; *c; c++) m[k++] = *c;
+            if (parts[q].bootable) { a = ", boot"; while (*a) m[k++] = *a++; }
+            if (q == root_part) { a = ", system"; while (*a) m[k++] = *a++; }
+            m[k] = '\0';
+            print_term(m);
+        }
+    }
+    if (root_disk >= 0 && disks[root_disk].type == DISK_RAM)
+        print_term("The system runs from memory: changes are lost at power off.");
+    if (root_disk < 0) print_term("WARNING: no disk with the system on it!");
+    {
+        char ram_msg[64] = "Installed RAM: ";
+        char ram_num[16]; itoa(detected_ram, ram_num);
+        int r = 0;
+        while (ram_msg[r]) r++;                    // after the label, whatever its length
+        for (int k = 0; ram_num[k]; k++) ram_msg[r++] = ram_num[k];
+        ram_msg[r++] = ' '; ram_msg[r++] = 'M'; ram_msg[r++] = 'B'; ram_msg[r] = '\0';
+        print_term(ram_msg);
+    }
+    {
+        // Da dove viene la misura della RAM, e quanta ne hanno le app
+        char m[100], n[16];
+        int k = 0;
+        const char* a = boot_ram_usabile() ? "Memory: boot loader map, " : "Memory: from the CMOS, ";
+        while (*a) m[k++] = *a++;
+        itoa((pfa_max_frames - pfa_riservati) / 256, n); for (char* c = n; *c; c++) m[k++] = *c;
+        a = " MB for apps";
+        while (*a) m[k++] = *a++;
+        if (boot_nmoduli) {
+            a = ", modules: ";
+            while (*a) m[k++] = *a++;
+            itoa((uint32_t)boot_nmoduli, n); for (char* c = n; *c; c++) m[k++] = *c;
+            if (boot_nmoduli) {
+                a = " (";
+                while (*a) m[k++] = *a++;
+                for (const char* c = boot_moduli[0].nome; *c && k < 80; c++) m[k++] = *c;
+                a = " at ";
+                while (*a) m[k++] = *a++;
+                itoa_hex(boot_moduli[0].inizio, n); for (char* c = n; *c; c++) m[k++] = *c;
+                m[k++] = ')';
+            }
+        }
+        m[k] = '\0';
+        print_term(m);
+        if (!moduli_ok) print_term("WARNING: a GRUB module found no room in memory.");
+    }
+
     // AUTOMAZIONE AVVIO AUDIO
-    print_term("Caricamento demone audio AC97...");
+    print_term("Loading the AC97 audio driver...");
     load_driver("/system/drivers/ac97.drv");
     load_driver("/system/drivers/rtl8139.drv");
 
-    // Tema del sistema: si applica da solo a ogni avvio. Il comando theme del
-    // terminale resta disponibile per cambiarlo al volo.
-    if (!load_theme("/system/themes/sea.json"))
-        print_term("ATTENZIONE: tema /system/themes/sea.json non trovato.");
-    
+    // Il tema di partenza: lo leggono il desktop e le app (theme_get)
+    if (!load_theme(current_theme))
+        print_term("WARNING: the theme was not found.");
+
+    // The boot sound is off for now (05-12-2026): BOOT_SOUND 1 brings it back.
+#define BOOT_SOUND 0
     if (sys_audio_play != 0) {
-        sys_audio_play("/system/media/startup.wav");
+        if (BOOT_SOUND) sys_audio_play("/system/media/startup.wav");
     } else {
-        print_term("ATTENZIONE: Driver audio non caricato.");
+        print_term("WARNING: audio driver not loaded.");
     }
-    refresh_requested = 1;
 
-    int shift_pressed = 0; // 0 = Rilasciato, 1 = Premuto
+    // All'avvio il kernel lancia la console (terminal --console), come
+    // Linux il login sulla prima console: la sua shell esegue /system/profile,
+    // che avvia il desktop. Il kernel non disegna piu' nulla: se la console
+    // non parte, lo dice sulla schermata d'avvio e resta li'.
+    console_da_rilanciare = 1;
 
-    
-    // Prima del ciclo, dichiariamo la memoria del tempo
-    uint8_t last_second = 0; 
-    uint32_t last_render_tick = 0; 
-    
+    // IL CICLO PRINCIPALE: il kernel fa da postino. La rete e il robottino
+    // avanzano, i comandi di sistema chiesti dal terminale si eseguono qui
+    // (kcmd), mouse e tastiera diventano eventi per chi ha lo schermo.
     while (1) {
-        // V-SYNC STRICT: 50 FPS massimi! (100 tick / 2)
-        if (refresh_requested && (system_ticks - last_render_tick >= 2 || anim_active)) {
-            refresh_requested = 0;
-            last_render_tick = system_ticks; 
-            render_desktop(mouse_x, mouse_y, is_clicking);
+        libera_stack_rimasti();          // gli stack dei processi chiusi da soli
+#ifdef PANIC_TEST
+        if (system_ticks > 4000) kernel_panic("PANIC_TEST: a panic on purpose");
+#endif
+        if (console_da_rilanciare) {
+            console_da_rilanciare = 0;
+            int pid = spawn_edxi("/system/sys_apps/terminal.edxi");
+            if (pid < 0) bootscreen_status("ERROR: the console /system/sys_apps/terminal.edxi does not start.");
+            else { spawn_put_args(pid, "terminal --console"); spawn_ready(pid); }
         }
-
-        // La rete lavora fra un fotogramma e l'altro: risponde all'ARP e al ping
-        // anche quando nessuna applicazione la sta usando.
+        kernel_share_lock();            // a processor waiting for the kernel gets it now
         net_poll();
-
-
-        // Anche la risposta dell'IA avanza qui. L'app che l'ha chiesta dorme
-        // (gui_yield la sospende fino al primo evento del mouse), ma il testo
-        // vive nel kernel e lo disegna il kernel: non serve svegliarla per
-        // vederlo comparire.
         robot_tick();
-
-        // Il mouse arriva per interrupt: i suoi byte stanno nel buffer ad anello.
-        // La tastiera resta in polling, ma si legge la porta SOLO se il byte
-        // presente e' suo (bit 5 a zero): se e' del mouse, e' dell'interrupt.
-        uint8_t ps2_status = inb(0x64);
-        int mouse_ready = (mouse_ring_tail != mouse_ring_head);
-        int kbd_ready   = (ps2_status & 0x01) && !(ps2_status & 0x20);
-
-        if (mouse_ready || kbd_ready) {
-            if (mouse_ready) {
-                mouse_byte[mouse_cycle++] = (int8_t)mouse_ring[mouse_ring_tail];
-                mouse_ring_tail = (uint8_t)(mouse_ring_tail + 1);
-
-                // RISINCRONIZZAZIONE: nel primo byte di ogni pacchetto il bit 3 vale
-                // sempre 1. Se durante un render lungo il buffer PS/2 perde un byte,
-                // senza questo controllo la sequenza resta sfasata per sempre e la
-                // freccia impazzisce.
-                if (mouse_cycle == 1 && !((uint8_t)mouse_byte[0] & 0x08)) {
-                    mouse_cycle = 0;   // byte spurio: scartato, restiamo allineati
+        kcmd_service();
+        // "procdump" on the boot line (06-12-2026, to find a machine that
+        // stays at "Preparing the desktop..."): every 10 seconds a line per
+        // process in the log, so on the serial port too
+        {
+            static int pd = -1;
+            static uint32_t pd_next = 0;
+            if (pd < 0) pd = boot_has("procdump");
+            if (pd && system_ticks >= pd_next) {
+                pd_next = system_ticks + 1000;
+                char m[160], n[12];
+                for (int p = 0; p < proc_n; p++) {
+                    if (!PROC(p).active && !PROC(p).zombie) continue;
+                    m[0] = 0;
+                    #define PD_ADD(s) do { const char* q_ = (s); int k_ = 0; while (m[k_]) k_++; while (*q_ && k_ < 150) m[k_++] = *q_++; m[k_] = 0; } while (0)
+                    #define PD_NUM(v) do { itoa((uint32_t)(v), n); PD_ADD(n); } while (0)
+                    PD_ADD("procdump: pid "); PD_NUM(p); PD_ADD(" "); PD_ADD(PROC(p).name);
+                    PD_ADD(" active "); PD_NUM(PROC(p).active);
+                    PD_ADD(" input "); PD_NUM(PROC(p).waiting_for_input);
+                    PD_ADD(" wake "); PD_NUM(PROC(p).wake_tick);
+                    PD_ADD(" pipe "); PD_NUM(PROC(p).wait_pipe + 1);
+                    PD_ADD(" child "); PD_NUM(PROC(p).wait_child + 1);
+                    PD_ADD(" zombie "); PD_NUM(PROC(p).zombie);
+                    PD_ADD(" stopped "); PD_NUM(PROC(p).stopped);
+                    PD_ADD(" cpu "); PD_NUM(PROC(p).on_cpu);
+                    PD_ADD(" ticks "); PD_NUM(PROC(p).cpu_ticks);
+                    PD_ADD(" mail "); PD_NUM(PROC(p).mb_head - PROC(p).mb_tail);
+                    print_term(m);
                 }
-
-                if (mouse_cycle == 3) {
-                    mouse_cycle = 0;
-
-                    // GLI SPOSTAMENTI SONO NUMERI A 9 BIT: gli 8 bit bassi stanno nei
-                    // byte 1 e 2, il SEGNO nei bit 4 (X) e 5 (Y) del primo byte.
-                    // Leggerli come semplici int8_t funziona solo finche' il mouse si
-                    // sposta di meno di 128 unita' per pacchetto: nei movimenti veloci
-                    // il valore cambiava segno e la freccia saltava all'indietro,
-                    // tanto che sembrava sparire.
-                    uint8_t mflags = (uint8_t)mouse_byte[0];
-                    int dx = (uint8_t)mouse_byte[1];
-                    int dy = (uint8_t)mouse_byte[2];
-                    if (mflags & 0x10) dx -= 256;
-                    if (mflags & 0x20) dy -= 256;
-
-                    // OVERFLOW (bit 6/7): il movimento era piu' ampio di quanto stia
-                    // nel pacchetto. Invece di azzerarlo, e fermare la freccia, si
-                    // prende il massimo nella direzione giusta.
-                    if (mflags & 0x40) dx = (mflags & 0x10) ? -255 : 255;
-                    if (mflags & 0x80) dy = (mflags & 0x20) ? -255 : 255;
-
-                    prev_clicking = is_clicking;
-
-
-                    is_clicking = mouse_byte[0] & 0x01;
-                    
-                    mouse_x += dx;
-                    mouse_y -= dy;
-
-                    if (mouse_x < 0) mouse_x = 0;
-                    if (mouse_x >= fb_width) mouse_x = fb_width - 1;
-                    if (mouse_y < 0) mouse_y = 0;
-                    if (mouse_y >= fb_height) mouse_y = fb_height - 1;
-                    
-                    // =======================================================
-                    // IL RIDISEGNO FLUIDO DEL CURSORE
-                    // Se il mouse si muove o clicca, ridisegniamo il cursore!
-                    // Ora che abbiamo bloccato il risveglio multiplo delle app,
-                    // il motore grafico è abbastanza veloce da reggerlo a 100 FPS.
-                    // =======================================================
-                    if (is_clicking != prev_clicking) {
-                        refresh_requested = 1;   // lo stato "premuto" cambia la grafica
-                    }
-                    else if (dx != 0 || dy != 0) {
-                        if (mascot_drag || dragged_window != -1 || resizing_window != -1 || scrolling_window != -1) {
-                            refresh_requested = 1;          // la scena si muove davvero
-                        } else {
-                            int sig = compute_hover_sig();
-                            if (sig != last_hover_sig) {
-                                last_hover_sig = sig;
-                                refresh_requested = 1;      // l'evidenziazione è cambiata
-                            } else {
-                                cursor_move(mouse_x, mouse_y); // solo la freccia
-                            }
-                        }
-                    }
-
-                    // =======================================================
-                    // OTTIMIZZAZIONE 2: LA SVEGLIA SPIETATA (MULTI-WINDOW)
-                    // =======================================================
-                    int active_win = window_order[0];
-                    for(int p=1; p<MAX_PROCESSES; p++) {
-                        if (process_table[p].active && process_table[p].waiting_for_input == 2) {
-                            // FIX 4: Se la finestra attiva APPARTIENE a questo processo, sveglialo
-                            if (windows[active_win].owner_pid == p) {
-                                process_table[p].waiting_for_input = 0; 
-                            }
-                        }
-                    }
-
-                    
-
-
-                   
-                    
-
-                    // --- LOGICA DI INTERAZIONE MOUSE (Z-Ordered) ---
-                    if (is_clicking == 1 && prev_clicking == 0) {
-                        
-                        // Calcolo dinamico della Y per le hitbox animate
-                        int tb_y = taskbar_content_y();
-
-                        // PRESA DELLA MASCOTTE: prima di tutto il resto, cosi'
-                        // afferrarla non porta in primo piano la finestra sotto
-                        // ne' fa scattare il trascinamento della barra del titolo,
-                        // e soprattutto non azzera il fuoco qui sotto.
-                        {
-                            int mxp, myp;
-                            mascot_pos(&mxp, &myp);
-                            if (mascot_hit(mouse_x, mouse_y)) {
-                                mascot_drag = 1;
-                                mascot_grab_dx = mouse_x - mxp;
-                                mascot_grab_dy = mouse_y - myp;
-                                refresh_requested = 1;
-                                prev_clicking = is_clicking;
-                                continue;
-                            }
-                        }
-                        // VASSOIO DI CASA VUOTO: cliccandolo, una nuvoletta dice
-                        // quale applicazione sta usando la mascotte.
-                        if (mascot_where() != 1 && mascot_host >= 0 &&
-                            // Vassoio piu' la colonna in cui salgono le particelle:
-                            // nascono 4px sopra la base, salgono di 20 e hanno un
-                            // raggio di 3, quindi arrivano a circa 27px d'altezza.
-                            mouse_x >= home_tray_cx - 8 && mouse_x <= home_tray_cx + 8 &&
-                            mouse_y >= home_tray_base - 27 && mouse_y <= home_tray_base) {
-                            mascot_tip = !mascot_tip;
-                            refresh_requested = 1;
-                            prev_clicking = is_clicking;
-                            continue;
-                        }
-                        mascot_tip = 0;   // qualunque altro click la richiude
-                        // DI DEFAULT TOGLIAMO IL FOCUS A TUTTI (Se il click cade nel vuoto resterà così)
-                        int old_tooltip = active_tooltip_window; // Salviamo la nuvoletta aperta prima di resettarla
-                        active_tooltip_window = -1;
-                        
-                        // SVUOTIAMO IL BUFFER TASTIERA AL CAMBIO DI FOCUS
-                        last_key_pressed = 0;
-
-                        // ========================================================================
-                        // HITBOX TASKBAR DINAMICA E CHIUSURA MENU
-                        // ========================================================================
-                        int tb_w = taskbar_w;
-                        int tb_x = (fb_width - tb_w) / 2;
-                        
-                        int clicked_on_menu = 0;
-                        // Il pulsante Start ora segue l'ancoraggio sinistro dinamico (tb_x + 7)
-                        int start_btn_x = tb_x + 7;
-                        int clicked_on_start_btn = (mouse_x >= start_btn_x && mouse_x <= start_btn_x + 80 && mouse_y >= tb_y && mouse_y <= tb_y + 26);
-
-                        // 1. Verifichiamo se il click è caduto dentro un menu aperto
-                        for (int m = 0; m < MAX_WINDOWS; m++) {
-                            if (windows[m].active && (windows[m].type == WIN_TYPE_START_MENU || windows[m].type == WIN_TYPE_APP_MENU)) {
-                                if (mouse_x >= windows[m].x && mouse_x <= windows[m].x + windows[m].w && 
-                                    mouse_y >= windows[m].y && mouse_y <= windows[m].y + windows[m].h) {
-                                    clicked_on_menu = 1; break;
-                                }
-                            }
-                        }
-
-                        // 2. Se clicco nel vuoto chiudi i menu
-                        if (!clicked_on_menu && !clicked_on_start_btn) {
-                            for (int m = 0; m < MAX_WINDOWS; m++) {
-                                if (windows[m].active && (windows[m].type == WIN_TYPE_START_MENU || windows[m].type == WIN_TYPE_APP_MENU)) {
-                                    windows[m].active = 0;
-                                    refresh_requested = 1;
-                                }
-                            }
-                        }
-
-                        if (clicked_on_start_btn) {
-                            int menu_open = -1;
-                            for(int m=0; m<MAX_WINDOWS; m++) {
-                                if(windows[m].active && windows[m].type == WIN_TYPE_START_MENU) menu_open = m;
-                            }
-
-                            if (menu_open != -1) {
-                                windows[menu_open].active = 0; 
-                                for(int m=0; m<MAX_WINDOWS; m++) if(windows[m].type == WIN_TYPE_APP_MENU) windows[m].active = 0; 
-                            } else {
-                                // Il menu principale si apre allineato al pulsante Main,
-                                // qualche pixel sopra la barra. L'elenco delle app si
-                                // rilegge a ogni apertura, cosi' e' sempre aggiornato.
-                                int sm = open_window(WIN_TYPE_START_MENU, "", start_btn_x,
-                                                     taskbar_panel_top() - 8 - SM_H, SM_W, SM_H, 0);
-                                if (sm != -1) {
-                                    windows[sm].t_buffer[0] = '\0';
-                                    windows[sm].t_scroll = 0;
-                                    start_menu_load_apps(&windows[sm]);
-                                }
-                                sm_bg_ok = 0;              // lo strato fisso va ridisegnato
-                                sm_exit_armed_until = 0;
-                            }
-                            refresh_requested = 1;
-                            continue; 
-                        }
-
-                        // ========================================================================
-                        // CLICK SULL'ICONA "INFO" (Ancorata a destra) - ARMA IL CLICK
-                        // ========================================================================
-                        int clock_x_hit = (tb_x + tb_w) - 33;
-                        int info_w_hit = 26;
-                        int info_x_hitbox = clock_x_hit - info_w_hit - 10; 
-                        
-                        if (mouse_x >= info_x_hitbox && mouse_x <= info_x_hitbox + info_w_hit && mouse_y >= tb_y && mouse_y <= tb_y + 26) {
-                            pressed_info_btn = 1; // Armiamo il bottone
-                            continue; 
-                        }
-                        
-                        // ========================================================================
-                        // CLICK SUI PULSANTI DELLE APP (Area centrale dinamica e Sincronizzata)
-                        // ========================================================================
-                        int tb_start_x_hit = start_btn_x + 88; // Inizio esatto: tb_x + 95
-                        
-                        // CORREZIONE BUG: Allineiamo la fine della hitbox al calcolo visivo del separatore integrale
-                        int tb_end_x_hit = (info_x_hitbox - 15) - 12; 
-                        
-                        if (mouse_y >= tb_y && mouse_y <= tb_y + 26 && mouse_x >= tb_start_x_hit && mouse_x <= tb_end_x_hit) {
-                            int valid_wins[MAX_WINDOWS];
-                            int valid_count = get_taskbar_windows(valid_wins);
-                            if (valid_count > 0) {
-                                int tb_area_w = tb_end_x_hit - tb_start_x_hit;
-                                
-                                // Usiamo la stessa soglia di tolleranza visiva (> 10)
-                                if (tb_area_w > 10) {
-                                    int btn_w = tb_area_w / valid_count;
-                                    if (btn_w > 160) btn_w = 160;
-                                    
-                                    // I bottoni sono cliccabili SOLO se sono visibili (stessa soglia grafica btn_w > 30)
-                                    if (btn_w > 30) {
-                                        int clicked_idx = (mouse_x - tb_start_x_hit) / btn_w;
-                                        
-                                        // Precisione Pixel-Perfect: calcoliamo in che punto del singolo slot è caduto il mouse.
-                                        // Poiché il bottone visivo è largo (btn_w - 4), escludiamo i 4px di gap a destra!
-                                        int local_click_x = (mouse_x - tb_start_x_hit) % btn_w;
-                                        
-                                        if (clicked_idx >= 0 && clicked_idx < valid_count && local_click_x <= (btn_w - 4)) {
-                                            int target_win = valid_wins[clicked_idx];
-                                            bring_to_front(target_win);
-                                            windows[target_win].is_minimized = 0;
-                                            global_active_win = target_win; 
-                                            
-                                            update_taskbar_state(); 
-                                            
-                                            for(int m=0; m<MAX_WINDOWS; m++) {
-                                                if (windows[m].active && (windows[m].type == WIN_TYPE_START_MENU || windows[m].type == WIN_TYPE_APP_MENU)) windows[m].active = 0;
-                                            }
-                                            refresh_requested = 1;
-                                            continue; 
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-
-                        // ====================================================
-                        // MENU APERTO: la tendina intercetta il click prima di
-                        // chiunque altro, altrimenti finirebbe alla finestra
-                        // che si trova sotto di essa.
-                        // ====================================================
-                        if (open_menu_win >= 0 && open_menu_idx >= 0 &&
-                            windows[open_menu_win].active) {
-                            window_t* omw = &windows[open_menu_win];
-                            int n  = omw->menu_item_count[open_menu_idx];
-                            int dx = menu_title_box(omw, open_menu_idx, 0);
-                            int dw = menu_drop_w(omw, open_menu_idx);
-                            int dy = PANEL_BAR_H;
-
-                            if (mouse_x > dx && mouse_x < dx + dw - 1 &&
-                                mouse_y >= dy + 3 && mouse_y < dy + 3 + n * MENU_ITEM_H) {
-                                int item = (mouse_y - (dy + 3)) / MENU_ITEM_H;
-                                omw->menu_action = open_menu_idx * 100 + item + 1;
-                            }
-                            open_menu_win = -1;
-                            open_menu_idx = -1;
-                            refresh_requested = 1;
-                            continue;          // in ogni caso il click e' consumato
-                        }
-
-
-                        // SCUDO TASKBAR: Ferma i click diretti alle finestre sotto la barra (Scudo animato)
-                        if (mouse_y >= tb_y) {
-                            continue; 
-                        }
-
-                        // ====================================================
-                        // SCUDO PANNELLO: la barra dei menu appartiene alla
-                        // finestra che ha il fuoco, non a quella che si trova
-                        // geometricamente sotto di essa. Cliccarla equivale
-                        // quindi a cliccare la finestra gia' selezionata, e il
-                        // fuoco non deve cambiare. Senza questo scudo il test
-                        // di appartenenza piu' sotto pescherebbe la finestra
-                        // massimizzata, che parte sopra il pannello.
-                        // Se nessuna finestra ha il fuoco, la barra e' del
-                        // desktop e il click viene semplicemente assorbito.
-                        // ====================================================
-                        if (mouse_y < PANEL_BAR_H) {
-                            // Titoli dei menu: aprono e chiudono la tendina
-                            int mo = panel_owner();
-                            if (mo >= 0 && windows[mo].menu_count > 0) {
-                                for (int mi = 0; mi < windows[mo].menu_count; mi++) {
-                                    int mw, mx0 = menu_title_box(&windows[mo], mi, &mw);
-                                    if (mouse_x >= mx0 && mouse_x < mx0 + mw) {
-                                        if (open_menu_win == mo && open_menu_idx == mi) {
-                                            open_menu_win = -1; open_menu_idx = -1;
-                                        } else {
-                                            open_menu_win = mo; open_menu_idx = mi;
-                                        }
-                                        refresh_requested = 1;
-                                        break;
-                                    }
-                                }
-                            }
-                            int f = global_active_win;
-                            if (f >= 0 && f < MAX_WINDOWS && windows[f].active && !windows[f].is_minimized) {
-                                int bx_c, bx_m, bx_n, by_c;
-                                window_btns(&windows[f], &bx_c, &bx_m, &bx_n, &by_c);
-
-                                if (mouse_y >= by_c && mouse_y <= by_c + 19) {
-                                    if (mouse_x >= bx_c && mouse_x <= bx_c + 23) {
-                                        pressed_window_id = f; pressed_window_btn = 1;
-                                    } else if (mouse_x >= bx_m && mouse_x <= bx_m + 23) {
-                                        pressed_window_id = f; pressed_window_btn = 2;
-                                    } else if (mouse_x >= bx_n && mouse_x <= bx_n + 23) {
-                                        pressed_window_id = f; pressed_window_btn = 3;
-                                    }
-                                }
-                            }
-                            continue;   // il click resta al pannello: nessun cambio di fuoco
-                        }
-
-                        // Controlliamo dall'alto verso il basso
-                        for (int order_idx = 0; order_idx < MAX_WINDOWS; order_idx++) {
-                            int i = window_order[order_idx];
-                            
-                            // Ignoriamo completamente le finestre ridotte a icona (Ghost Windows)
-                            if (windows[i].active && !windows[i].is_minimized) {
-                                // Il cursore si trova dentro il perimetro di questa finestra?
-                                if (mouse_x >= windows[i].x && mouse_x <= windows[i].x + windows[i].w && 
-                                    mouse_y >= windows[i].y && mouse_y <= windows[i].y + windows[i].h) {
-                                    bring_to_front(i); // Portala subito in primo piano
-                                    global_active_win = i; // RESTITUIAMO IL FOCUS
-
-                                    // =======================================================
-                                    // Il Menu Start non ha X, Barra Titolo e Ridimensionamento
-                                    // =======================================================
-                                    if (windows[i].type != WIN_TYPE_START_MENU && windows[i].type != WIN_TYPE_APP_MENU) {
-
-                                        // =======================================================
-                                        // CLICK SULL'ICONA (NUVOLA INFORMATIVA)
-                                        // =======================================================
-                                        // Da massimizzata l'icona non esiste: quella zona e' il
-                                        // pannello dei menu, e il tooltip non va armato.
-                                        int icon_x = windows[i].x + 6;
-                                        int icon_y = windows[i].y + 8;
-                                        // Solo il terminale ha ancora l'icona: altrove
-                                        // quella zona ospita il vassoio e non risponde.
-                                        if (!windows[i].is_maximized &&
-                                            windows[i].type == WIN_TYPE_TERMINAL &&
-                                            mouse_x >= icon_x && mouse_x <= icon_x + 16 &&
-                                            mouse_y >= icon_y && mouse_y <= icon_y + 16) {
-                                            // Effetto Toggle (Accendi/Spegni al click ripetuto)
-                                            if (old_tooltip != i) active_tooltip_window = i; 
-                                            refresh_requested = 1;
-                                            break; // Assorbiamo il click!
-                                        }
-
-                                        // Coordinate dei tre comandi: sulla barra del titolo a
-                                        // finestra normale, nel pannello dei menu da massimizzata.
-                                        int btn_x, max_x, min_x, btn_y;
-                                        window_btns(&windows[i], &btn_x, &max_x, &min_x, &btn_y);
-
-                                        // Pulsante X (Chiudi finestra) - ORA "ARMA" SOLO IL CLICK
-                                        if (mouse_x >= btn_x && mouse_x <= btn_x + 23 && mouse_y >= btn_y && mouse_y <= btn_y + 19) {
-                                            pressed_window_id = i;
-                                            pressed_window_btn = 1; // 1 = Azione Chiusura
-                                            break; 
-                                        }
-
-                                        // Pulsante MAXIMIZE (+) - ORA "ARMA" SOLO IL CLICK
-                                        if (mouse_x >= max_x && mouse_x <= max_x + 23 && mouse_y >= btn_y && mouse_y <= btn_y + 19) {
-                                            pressed_window_id = i;
-                                            pressed_window_btn = 2; // 2 = Azione Massimizza
-                                            break;
-                                        }
-
-                                        // PULSANTE MINIMIZZA - ORA "ARMA" SOLO IL CLICK
-                                        if (mouse_x >= min_x && mouse_x <= min_x + 23 && mouse_y >= btn_y && mouse_y <= btn_y + 19) {
-                                            pressed_window_id = i;
-                                            pressed_window_btn = 3; // 3 = Azione Minimizza
-                                            break;
-                                        }
-
-
-                                        // Barra del Titolo (Trascinamento - BLOCCATO SE MASSIMIZZATA)
-                                        if (mouse_x >= windows[i].x + 4 && mouse_x <= windows[i].x + windows[i].w - 4 && 
-                                            mouse_y >= windows[i].y + 4 && mouse_y <= windows[i].y + 28 && !windows[i].is_maximized) {
-                                            dragged_window = i; 
-                                            drag_offset_x = mouse_x - windows[i].x;
-                                            drag_offset_y = mouse_y - windows[i].y;
-                                            break; 
-                                        }
-
-                                        // ANGOLO DI RIDIMENSIONAMENTO (BLOCCATO SE MASSIMIZZATA)
-                                        int res_x = windows[i].x + windows[i].w - 16;
-                                        int res_y = windows[i].y + windows[i].h - 16;
-                                        if (mouse_x >= res_x && mouse_x <= res_x + 16 && mouse_y >= res_y && mouse_y <= res_y + 16 && !windows[i].is_maximized) {
-                                            resizing_window = i;
-                                            resize_frame_w = windows[i].w;
-                                            resize_frame_h = windows[i].h;
-                                            break;
-                                        }
-
-
-
-                                    }
-
-
-                                    // Logiche Terminale (AGGIORNATE PER DRAG SCROLLBAR)
-                                    if (windows[i].type == WIN_TYPE_TERMINAL) {
-                                        // Ricalcoliamo le coordinate con i nuovi margini
-                                        int term_x = windows[i].x + 4;
-                                        int term_y = windows[i].y + 32;
-                                        int term_w = windows[i].w - 8;
-                                        int term_h = windows[i].h - 36;
-                                        
-                                        int sb_x = term_x + term_w - 20; 
-                                        int sb_y = term_y;  
-                                        int sb_h = term_h;                
-                                        
-                                        // A. CLICK SUL CURSORE DELLA SCROLLBAR (Inizia trascinamento)
-                                        if (windows[i].t_max_scrl > 0 && mouse_x >= sb_x && mouse_x <= sb_x + 20 && 
-                                            mouse_y >= windows[i].t_thumb_y && mouse_y <= windows[i].t_thumb_y + windows[i].t_thumb_h) {
-                                            scrolling_window = i;
-                                            scroll_drag_offset_y = mouse_y; // <-- Memorizziamo la Y esatta del mouse
-                                            scroll_start_val = windows[i].t_scroll; // <-- Memorizziamo lo scroll esatto
-                                            break;
-                                        }
-                                        // B. Scrollbar SU (Freccia in alto)
-                                        else if (mouse_x >= sb_x && mouse_x <= sb_x + 20 && mouse_y >= sb_y && mouse_y <= sb_y + 20) {
-                                            windows[i].t_scroll += 2; 
-                                        }
-                                        // C. Scrollbar GIU (Freccia in basso)
-                                        else if (mouse_x >= sb_x && mouse_x <= sb_x + 20 && mouse_y >= sb_y + sb_h - 20 && mouse_y <= sb_y + sb_h) {
-                                            windows[i].t_scroll -= 2;
-                                            if (windows[i].t_scroll < 0) windows[i].t_scroll = 0;
-                                        }
-                                        // D. Click sul binario vuoto (Effetto Page Up / Page Down)
-                                        else if (windows[i].t_max_scrl > 0 && mouse_x >= sb_x && mouse_x <= sb_x + 20 && 
-                                                 mouse_y > sb_y + 20 && mouse_y < sb_y + sb_h - 20) {
-                                            if (mouse_y < windows[i].t_thumb_y) windows[i].t_scroll += 10;
-                                            else windows[i].t_scroll -= 10;
-                                            if (windows[i].t_scroll < 0) windows[i].t_scroll = 0;
-                                            if (windows[i].t_scroll > windows[i].t_max_scrl) windows[i].t_scroll = windows[i].t_max_scrl;
-                                        }
-                                        // E. Click sulla riga di input testuale del terminale
-                                        else if (mouse_y >= (term_y + term_h - 40) && mouse_y <= (term_y + term_h - 10)) {
-                                            int max_input_chars = (term_w - 60) / 8;
-                                            int start_idx = 0;
-                                            if (windows[i].t_cursor >= max_input_chars) start_idx = windows[i].t_cursor - max_input_chars + 1;
-                                            
-                                            int click_x_rel = mouse_x - (term_x + 42); // 10px margine + 32px di "OS> "
-                                            if (click_x_rel >= 0) {
-                                                int clicked_pos = start_idx + ((click_x_rel + 4) / 8);
-                                                if (clicked_pos > windows[i].t_len) clicked_pos = windows[i].t_len;
-                                                windows[i].t_cursor = clicked_pos;
-                                                blink_counter = 0;
-                                                refresh_requested = 1;
-                                            }
-                                        }
-                                    }
-                                    
-                                    
-                                    
-                                    // Menu principale: tutto in start_menu_click(). Il vecchio
-                                    // sottomenu Applications non esiste piu': le app sono
-                                    // direttamente nel menu, e il loro avvio e' launch_app().
-                                    if (windows[i].type == WIN_TYPE_START_MENU) {
-                                        start_menu_click(i, mouse_x, mouse_y);
-                                    }
-                                    // =======================================================
-                                    // 7. Logiche App GUI (Focus sulle Textbox)
-                                    // =======================================================
-                                    else if (windows[i].type == WIN_TYPE_APP_GUI) {
-                                        int app_x = windows[i].x + 4;
-                                        int app_y = windows[i].y + 30; 
-                                        int clicked_on_textbox = 0;
-                                        
-                                        // Scansioniamo tutti gli elementi grafici dell'app per vedere se abbiamo colpito una Textbox
-                                        for(int e = 0; e < windows[i].ui_count; e++) {
-                                            gui_element_t* el = &windows[i].ui_elements[e];
-                                            // AREA DI TESTO MULTILINEA: fuoco, cursore o pagina
-                                            if (el->type == 6) {
-                                                int ex = app_x + el->x;
-                                                int ey = app_y + el->y;
-                                                int ti = el->color2 & 0xFF;
-                                                if (ti < TA_MAX && windows[i].ta[ti].buf &&
-                                                    mouse_x >= ex && mouse_x <= ex + el->w &&
-                                                    mouse_y >= ey && mouse_y <= ey + el->h) {
-                                                    focused_window_id = i;
-                                                    focused_element_idx = e;
-                                                    clicked_on_textbox = 1;
-                                                    ta_click(&windows[i].ta[ti], el, mouse_x - ex, mouse_y - ey);
-                                                    blink_counter = 0;
-                                                    refresh_requested = 1;
-                                                    break;
-                                                }
-                                                continue;
-                                            }
-                                            if (el->type == 4) { 
-                                                int ex = app_x + el->x;
-                                                int ey = app_y + el->y;
-                                                
-
-                                                // Abbiamo cliccato questa Textbox
-                                                if (mouse_x >= ex && mouse_x <= ex + el->w && mouse_y >= ey && mouse_y <= ey + el->h) {
-                                                    focused_window_id = i;
-                                                    focused_element_idx = e;
-                                                    clicked_on_textbox = 1;
-                                                            
-                                                    // =======================================================
-                                                    // CALCOLO CLICK PROPORZIONALE (Con Scroll-Awareness)
-                                                    // =======================================================
-                                                    int t_len = 0; while(el->text[t_len] != '\0') t_len++;
-                                                    
-                                                    // Ricalcoliamo lo scroll per capire DOVE ESATTAMENTE abbiamo cliccato
-                                                    int temp_cursor_offset = 0;
-                                                    for (int k = 0; k < focused_cursor_pos && el->text[k] != '\0'; k++) {
-                                                        unsigned char uc = (unsigned char)el->text[k];
-                                                        if (FONT_HAS(uc)) {
-                                                            if (uc == ' ') temp_cursor_offset += 5;
-                                                            else temp_cursor_offset += font_prop[uc].width + 1;
-                                                        } else temp_cursor_offset += 8;
-                                                    }
-                                                    
-                                                    int text_area_w = el->w - 8;
-                                                    int scroll_x = 0;
-                                                    if (temp_cursor_offset > text_area_w - 12) {
-                                                        scroll_x = temp_cursor_offset - (text_area_w - 12);
-                                                    }
-
-                                                    // AGGIUNGIAMO LO SCROLL ALLA X RELATIVA DEL MOUSE
-                                                    int click_x_rel = mouse_x - (ex + 4) + scroll_x;
-                                                    int current_x = 0;
-                                                    int click_pos = 0;
-                                                            
-                                                    for (int k = 0; k < t_len; k++) {
-                                                        unsigned char uc = (unsigned char)el->text[k];
-                                                        int char_w = 8;
-                                                        if (FONT_HAS(uc)) {
-                                                            if (uc == ' ') char_w = 5;
-                                                            else char_w = font_prop[uc].width + 1;
-                                                        }
-                                                                
-                                                        if (click_x_rel < current_x + (char_w / 2)) break; 
-                                                                
-                                                        current_x += char_w;
-                                                        click_pos++;
-                                                    }
-                                                            
-                                                    focused_cursor_pos = click_pos;
-                                                    blink_counter = 0; 
-                                                            
-                                                    refresh_requested = 1;
-                                                    break;
-                                                }
-
-                                            }
-                                        }
-                                        
-                                        // Se clicchiamo sulla finestra, ma NON su una textbox, perdiamo il Focus
-                                        if (!clicked_on_textbox && focused_window_id == i) {
-                                            focused_window_id = -1;
-                                            focused_element_idx = -1;
-                                            refresh_requested = 1;
-                                        }
-                                    }
-                                    break; // FONDAMENTALE: Abbiamo cliccato la finestra in cima, ignoriamo le altre
-                                }
-                            }
-                        }
-                    }
-
-                    // Se rilasciamo il click, resettiamo tutto
-                    // =======================================================
-                    // FASE DI RILASCIO: ESEGUIAMO L'AZIONE SE SIAMO ANCORA SUL BOTTONE
-                    // =======================================================
-                    if (is_clicking == 0 && prev_clicking == 1) {
-                        // RILASCIO DELLA MASCOTTE: cerca il vassoio piu' vicino.
-                        // Il criterio e' la distanza fra i centri, non la
-                        // sovrapposizione: cosi' basta avvicinarsi e lei salta
-                        // al posto, invece di dover centrare il bersaglio al pixel.
-                        if (mascot_drag) {
-                            mascot_drag = 0;
-                            refresh_requested = 1;
-
-                            int mcx = mouse_x - mascot_grab_dx + MASCOT_W / 2;
-                            int mcy = mouse_y - mascot_grab_dy + MASCOT_H / 2;
-
-                            int best = -2, bestd = 40 * 40;   // 40 px di tolleranza
-
-                            for (int i = 0; i < MAX_WINDOWS; i++) {
-                                if (!window_has_tray(i)) continue;
-                                int tx = windows[i].x + 14;
-                                int ty = windows[i].y + 27;
-                                int dx = mcx - tx, dy = mcy - ty;
-                                int d = dx * dx + dy * dy;
-                                if (d < bestd) { bestd = d; best = i; }
-                            }
-
-                            // La taskbar e' un bersaglio come gli altri
-                            {
-                                int hx = mascot_home_x + MASCOT_W / 2;
-                                int hy = mascot_home_y + MASCOT_H / 2;
-                                int dx = mcx - hx, dy = mcy - hy;
-                                int d = dx * dx + dy * dy;
-                                if (d < bestd) { bestd = d; best = -1; }
-                            }
-                            // Il vassoio della barra superiore, se chi la possiede
-                            // e' massimizzato: lasciandola li', quella finestra ne
-                            // diventa l'ospite.
-                            if (panel_tray_active(global_active_win)) {
-                                int dx = mcx - panel_tray_cx();
-                                int dy = mcy - (PANEL_TRAY_BASE - 4);
-                                int d = dx * dx + dy * dy;
-                                if (d < bestd) { bestd = d; best = global_active_win; }
-                            }
-                            // Nessun bersaglio abbastanza vicino: torna a casa
-                            mascot_host = (best == -2) ? -1 : best;
-
-                            prev_clicking = is_clicking;
-                            continue;
-                        }
-                        // ========================================================================
-                        // RILASCIO SUL PULSANTE "INFO" (Apertura App)
-                        // ========================================================================
-                        int tb_y_rel = taskbar_content_y(); 
-                        int tb_w_rel = taskbar_w;
-                        int tb_x_rel = (fb_width - tb_w_rel) / 2;
-                        int clock_x_hit_rel = (tb_x_rel + tb_w_rel) - 33;
-                        int info_w_hit_rel = 26;
-                        int info_x_hitbox_rel = clock_x_hit_rel - info_w_hit_rel - 10; 
-                        
-                        // Apriamo l'app SOLO se avevamo premuto lì E stiamo rilasciando lì
-                        if (pressed_info_btn && mouse_x >= info_x_hitbox_rel && mouse_x <= info_x_hitbox_rel + info_w_hit_rel && mouse_y >= tb_y_rel && mouse_y <= tb_y_rel + 26) {
-                            char target_file[] = "/system/sys_apps/info.edxi";
-                            uint32_t actual_size = 0;
-                            if (ext2_read_file(target_file, NULL, 0, &actual_size) && actual_size > 0) {
-                                uint32_t* app_pt = (uint32_t*)kmalloc(4096);
-                                if (app_pt) {
-                                    for(int k=0; k<1024; k++) app_pt[k] = 0;
-                                    void* temp_buffer = kmalloc(500000); 
-                                    if (temp_buffer && ext2_read_file(target_file, (char*)temp_buffer, 500000, &actual_size)) {
-                                        uint32_t frames_needed = (actual_size / 4096) + 1;
-                                        for(uint32_t f = 0; f < frames_needed; f++) {
-                                            uint32_t phys_frame = pfa_alloc_frame();
-                                            app_pt[f] = phys_frame | 0x07; 
-                                            uint8_t* dest = (uint8_t*)phys_frame; 
-                                            uint8_t* src = (uint8_t*)temp_buffer + (f * 4096);
-                                            for(int b = 0; b < 4096; b++) {
-                                                if ((f * 4096 + b) < actual_size) dest[b] = src[b];
-                                                else dest[b] = 0;
-                                            }
-                                        }
-                                        kfree(temp_buffer);
-                                        uint8_t* mem_ptr = (uint8_t*)(app_pt[0] & 0xFFFFF000); 
-                                        if (mem_ptr[0] == 'E' && mem_ptr[1] == 'D' && mem_ptr[2] == 'X' && mem_ptr[3] == 'I' && mem_ptr[5] == 1) {
-                                            int is_gui = (mem_ptr[4] == 1);
-                                            void (*app_func)(void) = (void (*)(void))(0x40000000 + 16);
-                                            int new_pid = get_free_pid();
-                                            if (new_pid != -1) {
-                                                int app_win_id = open_window(is_gui ? WIN_TYPE_APP_GUI : WIN_TYPE_TERMINAL, target_file, 250, 200, 250, 180, new_pid);
-                                                create_process(app_func, app_win_id, app_pt, 1, -1, new_pid);
-                                                refresh_requested = 1;
-                                            } else {
-                                                for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                                                kfree(app_pt);
-                                            }
-                                        } else {
-                                            for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                                            kfree(app_pt);
-                                        }
-                                    } else {
-                                        if (temp_buffer) kfree(temp_buffer);
-                                        kfree(app_pt);
-                                    }
-                                }
-                            }
-                        }
-                        if (pressed_window_id != -1 && windows[pressed_window_id].active) {
-                            
-
-                            int i = pressed_window_id;
-                            int btn_x, max_x, min_x, btn_y;
-                            window_btns(&windows[i], &btn_x, &max_x, &min_x, &btn_y);
-                            int max_y = btn_y, min_y = btn_y;
-
-                            // A. Rilascio sul bottone CHIUDI
-                            if (pressed_window_btn == 1 && mouse_x >= btn_x && mouse_x <= btn_x + 23 && mouse_y >= btn_y && mouse_y <= btn_y + 19) {
-                                
-                                // === VERIFICA DELLO SCUDO I/O (Uninterruptible Sleep) ===
-                                int can_close = 1;
-                                for(int p = 1; p < MAX_PROCESSES; p++) {
-                                    // Se un processo collegato a questa finestra sta usando il disco...
-                                    if (process_table[p].active && (process_table[p].linked_window == i || process_table[p].parent_window == i)) {
-                                        if (process_table[p].is_critical_io == 1) {
-                                            can_close = 0; // DIVIETO DI CHIUSURA
-                                            break;
-                                        }
-                                    }
-                                }
-
-                                if (can_close == 0) {
-                                    // Feedback segreto nel terminale di sistema
-                                    print_term("SISTEMA: Chiusura bloccata. L'app sta leggendo/scrivendo sul disco!");
-                                } 
-                                else {
-                                    // NESSUN PERICOLO: Procediamo con l'animazione e la chiusura
-                                    /*
-                                    anim_start_x = windows[i].x; anim_start_y = windows[i].y; 
-                                    anim_start_w = windows[i].w; anim_start_h = windows[i].h;
-                                    
-                                    // Obiettivo: Collassare al centro lasciando un sottilissimo filo pinstripe di chiusura
-                                    anim_target_x = windows[i].x + (windows[i].w / 2) - 2;
-                                    anim_target_y = windows[i].y + (windows[i].h / 2) - 2;
-                                    anim_target_w = 4; anim_target_h = 4;
-                                    
-                                    anim_frames_total = 40; anim_frames_left = 40; anim_active = 1;
-                                    */
-                                    // === NUOVA LOGICA PARENT-CHILD (CHIUSURA) ===
-                                    for(int p = 1; p < MAX_PROCESSES; p++) {
-                                        // Se è la finestra madre (linked) O il Terminale genitore (parent)
-                                        if (process_table[p].active && (process_table[p].linked_window == i || process_table[p].parent_window == i)) {
-                                            
-                                            // Finestre figlie, memoria e taskbar
-                                            close_app(p);
-                                        }
-                                    }
-                                    
-                                    // Infine, chiudiamo SEMPRE la finestra
-                                    windows[i].active = 0;
-                                    update_taskbar_state(); // <--- AGGIUNTO QUI
-                                    refresh_requested = 1;
-                                }
-                            }
-                            // B. Rilascio sul bottone MASSIMIZZA
-                            else if (pressed_window_btn == 2 && mouse_x >= max_x && mouse_x <= max_x + 23 && mouse_y >= max_y && mouse_y <= max_y + 19) {
-                                if (windows[i].is_maximized) {
-                                    windows[i].x = windows[i].prev_x; windows[i].y = windows[i].prev_y;
-                                    windows[i].w = windows[i].prev_w; windows[i].h = windows[i].prev_h; windows[i].is_maximized = 0;
-                                } else {
-                                    windows[i].prev_x = windows[i].x; windows[i].prev_y = windows[i].y;
-                                    windows[i].prev_w = windows[i].w; windows[i].prev_h = windows[i].h;
-                                    // La barra del titolo (32px) scivola sotto
-                                    // il pannello, che la copre per intero: il
-                                    // contenuto dell'app comincia da solo sotto
-                                    // la barra dei menu, senza altri ricalcoli.
-                                    windows[i].x = 0;
-                                    windows[i].y = PANEL_BAR_H - 32;
-                                    windows[i].w = fb_width;
-                                    windows[i].h = taskbar_panel_docked_top() - windows[i].y;
-                                    windows[i].is_maximized = 1;
-                                }
-                                update_taskbar_state();
-                                refresh_requested = 1;
-                            }
-                            // C. Rilascio sul bottone MINIMIZZA (Target Predittivo Dinamico)
-                            else if (pressed_window_btn == 3 && mouse_x >= min_x && mouse_x <= min_x + 23 && mouse_y >= min_y && mouse_y <= min_y + 19) {
-                                int valid_wins[MAX_WINDOWS]; 
-                                int valid_wins_count = get_taskbar_windows(valid_wins);
-                                int my_tb_index = -1;
-                                for(int tw = 0; tw < valid_wins_count; tw++) { if (valid_wins[tw] == i) my_tb_index = tw; }
-                                
-                                // Calcoliamo la geometria futura della taskbar
-                                int max_tb_w = fb_width - 20;
-                                int min_tb_w = 220;
-                                // Minimizzando, il numero di bottoni sulla barra resta inalterato
-                                int fut_tb_w = min_tb_w + (valid_wins_count * 165);
-                                if (fut_tb_w > max_tb_w) fut_tb_w = max_tb_w;
-                                
-                                int fut_tb_x = (fb_width - fut_tb_w) / 2;
-                                int fut_start_btn_x = fut_tb_x + 7;
-                                int fut_tb_start_x = fut_start_btn_x + 88;
-                                
-                                int fut_clock_x = (fut_tb_x + fut_tb_w) - 33;
-                                int fut_tb_end_x = (fut_clock_x - 26 - 10) - 10;
-                                int fut_tb_area_w = fut_tb_end_x - fut_tb_start_x;
-                                
-                                int target_x = fut_tb_start_x; 
-                                int target_y = fb_height - 28; 
-                                int target_w = 160;
-                                
-                                if (valid_wins_count > 0 && fut_tb_area_w > 0) {
-                                    int btn_w = fut_tb_area_w / valid_wins_count;
-                                    if (btn_w > 160) btn_w = 160;
-
-                                    // La finestra atterra esattamente sul fondo bianco
-                                    // che porta il nome dell'app: stessi estremi che usa
-                                    // draw_text_shelf, dieci pixel dentro per lato
-                                    // (uno solo, per i pulsanti molto stretti).
-                                    int actual_w = btn_w - 4;
-                                    int bx  = fut_tb_start_x + (my_tb_index * btn_w);
-                                    int sx0 = bx + 10;
-                                    int sx1 = bx + actual_w - 11;
-                                    if (sx1 - sx0 < 6) { sx0 = bx + 1; sx1 = bx + actual_w - 2; }
-                                    target_x = sx0;
-                                    target_w = sx1 - sx0 + 1;
-                                }
-
-                                anim_start_x = windows[i].x; anim_start_y = windows[i].y; 
-                                anim_start_w = windows[i].w; anim_start_h = windows[i].h;
-                                
-                                // --- FIX BUG SFARFALLIO (RACE CONDITION) ---
-                                // Sincronizziamo subito i valori attuali con la partenza
-                                // in modo che il primo render non usi le vecchie coordinate rimaste sulla taskbar!
-                                anim_x = anim_start_x; anim_y = anim_start_y;
-                                anim_w = anim_start_w; anim_h = anim_start_h;
-                                // -------------------------------------------
-
-                                anim_target_x = target_x; anim_target_y = target_y;
-                                anim_target_w = target_w; anim_target_h = 26;
-                                
-                                anim_frames_total = 40; anim_frames_left = 40; anim_active = 1;
-
-                                windows[i].is_minimized = 1;
-                                int pos = -1; for(int m = 0; m < MAX_WINDOWS; m++) { if (window_order[m] == i) pos = m; }
-                                if (pos != -1) {
-                                    for(int m = pos; m < MAX_WINDOWS - 1; m++) window_order[m] = window_order[m+1];
-                                    window_order[MAX_WINDOWS - 1] = i; 
-                                }
-                                update_taskbar_state();
-                                refresh_requested = 1; 
-                            }
-                        }
-                    }
-
-                    // Reset generale incondizionato al momento in cui si alza il dito dal mouse
-                                        
-                    if (is_clicking == 0) {
-                        // Menu principale: la voce premuta si apre adesso, al
-                        // rilascio, e solo se il puntatore e' ancora sopra di lei
-                        start_menu_release(mouse_x, mouse_y);
-
-                        // Ridimensionamento a cornice: la nuova misura si applica
-                        // adesso, e la finestra si ridisegna una volta sola
-                        if (resizing_window != -1 && windows[resizing_window].active) {
-                            windows[resizing_window].w = resize_frame_w;
-                            windows[resizing_window].h = resize_frame_h;
-                            refresh_requested = 1;
-                        }
-                        dragged_window = -1;
-                        resizing_window = -1;
-                        scrolling_window = -1; 
-                        pressed_window_id = -1; // Azzeriamo il focus dei bottoni
-                        pressed_window_btn = 0; // Cancelliamo l'intenzione
-                        pressed_info_btn = 0;   // Resetta lo stato del tasto Info
-                    }
-
-                    // Applico il movimento alla finestra che stiamo trascinando (se esiste)
-                    if (dragged_window != -1 && windows[dragged_window].active) {
-                        windows[dragged_window].x = mouse_x - drag_offset_x;
-                        
-                        int new_y = mouse_y - drag_offset_y;
-                        
-                        // Limite Superiore: le finestre normali si fermano sotto il pannello
-                        int top_limit = PANEL_BAR_H;
-                        if (new_y < top_limit) new_y = top_limit;
-                        
-                    
-                        // Altezza taskbar (30px) + Altezza barra del titolo (~30px) = 60px di margine
-                        if (new_y > fb_height - 60) new_y = fb_height - 60;
-                        
-                        windows[dragged_window].y = new_y;
-                    }
-
-                    // Applico il ridimensionamento (se esiste)
-                    if (resizing_window != -1 && windows[resizing_window].active) {
-                        // Calcoliamo la nuova grandezza posizionando l'angolo sul cursore
-                        int new_w = mouse_x - windows[resizing_window].x + 8;
-                        int new_h = mouse_y - windows[resizing_window].y + 8;
-                        
-                        // I LIMITI DI ROCCIA: Leggiamo il bounding box minimo calcolato dalla Syscall 7
-                        int limit_w = windows[resizing_window].min_w;
-                        int limit_h = windows[resizing_window].min_h;
-                        
-                        if (new_w < limit_w) new_w = limit_w; 
-                        if (new_h < limit_h) new_h = limit_h; 
-                        
-                        // Si muove solo la cornice: la finestra cambiera' misura
-                        // una volta sola, al rilascio del mouse
-                        if (new_w != resize_frame_w || new_h != resize_frame_h) {
-                            resize_frame_w = new_w;
-                            resize_frame_h = new_h;
-                            refresh_requested = 1;
-                        }
-                    }
-                    // Applico il trascinamento della scrollbar del terminale
-                    if (scrolling_window != -1 && windows[scrolling_window].active) {
-                        int i = scrolling_window;
-                        int sb_h = windows[i].h - 36;
-                        int track_h = sb_h - 40;
-                        int draggable_space = track_h - windows[i].t_thumb_h;
-                        
-                        if (draggable_space > 0) {
-                            // 1. Calcoliamo SOLO la differenza di movimento del mouse
-                            int delta_y = mouse_y - scroll_drag_offset_y;
-                            
-                            // 2. Traduciamo i pixel spostati in "righe di testo" da far scorrere
-                            int delta_scroll = (delta_y * windows[i].t_max_scrl) / draggable_space;
-                            
-                            // 3. Applichiamo la differenza al valore iniziale
-                            // (Sottraiamo perché trascinare GIÙ significa andare verso la riga 0)
-                            windows[i].t_scroll = scroll_start_val - delta_scroll;
-                            
-                            // 4. Limiti di sicurezza
-                            if (windows[i].t_scroll < 0) windows[i].t_scroll = 0;
-                            if (windows[i].t_scroll > windows[i].t_max_scrl) windows[i].t_scroll = windows[i].t_max_scrl;
-                        }
-                    }
-                    
-                }
-            } else {
-                // --- LA TASTIERA ---
-                
-                uint8_t scancode = inb(0x60);
-                int top_win = global_active_win; // Usa il vero focus
-                
-                int app_pid = -1;
-                
-                if (top_win != -1) { // PROTEZIONE: Leggiamo solo se una finestra ha il focus!
-                    for(int p=1; p<MAX_PROCESSES; p++) {
-                        // Cerca se c'è un'app ancorata a questa finestra (App testuale) 
-                        // OPPURE se c'è un'app figlia di questa finestra (App GUI lanciata dal terminale)
-                        if (process_table[p].active && 
-                           (process_table[p].linked_window == top_win || process_table[p].parent_window == top_win)) {
-                            app_pid = p;
-                        }
-                    }
-
-                    // SVEGLIA INTELLIGENTE
-                    for(int p=1; p<MAX_PROCESSES; p++) {
-                        if (process_table[p].active && process_table[p].waiting_for_input == 2) {
-                            if (windows[top_win].owner_pid == p) {
-                                process_table[p].waiting_for_input = 0; 
-                            }
-                        }
-                    }
-                }
-
-
-
-                // 1. GESTIONE GLOBALE DEL TASTO SHIFT
-                if (scancode == 0x2A || scancode == 0x36) shift_pressed = 1; 
-                else if (scancode == 0xAA || scancode == 0xB6) shift_pressed = 0;
-
-                // MENU PRINCIPALE APERTO: la tastiera e' tutta sua, per la ricerca.
-                // Il tasto consumato diventa un codice di rilascio senza significato,
-                // cosi' nessun altro lo vede: ne' le textbox, ne' l'app sotto il menu.
+                m[0] = 0;
+                PD_ADD("procdump: screen owner "); PD_NUM(display_owner_pid + 1); PD_ADD(" (pid + 1), tick "); PD_NUM(system_ticks);
+                PD_ADD(", mouse bytes polled "); PD_NUM(mouse_polled);
+                print_term(m);
+                // the last mouse bytes (hex) and the last packet they made
+                m[0] = 0;
+                PD_ADD("procdump: mouse bytes:");
                 {
-                    int sm_open = start_menu_find();
-                    if (sm_open != -1 && scancode < 128 && scancode != 0x2A && scancode != 0x36) {
-                        start_menu_key(sm_open, scancode);
-                        scancode = 0x80;
+                    static const char hx[] = "0123456789ABCDEF";
+                    int k = 0;
+                    while (m[k]) k++;
+                    uint32_t from = mouse_seen_n > 16 ? mouse_seen_n - 16 : 0;
+                    for (uint32_t i = from; i < mouse_seen_n; i++) {
+                        uint8_t v = mouse_seen[i % 16];
+                        m[k++] = ' '; m[k++] = hx[v >> 4]; m[k++] = hx[v & 15];
                     }
+                    m[k] = 0;
                 }
-
-
-                // =======================================================
-                // AREA DI TESTO MULTILINEA: frecce e pagine
-                // Se il fuoco e' su un'area, le frecce sono sue: ta_nav
-                // impedisce che le gestisca anche la textbox a riga singola.
-                // =======================================================
-                int ta_nav = 0;
-                {
-                    textarea_t* fta;
-                    gui_element_t* fel;
-                    if (ta_focus(top_win, &fta, &fel)) {
-                        if      (scancode == 0x4B) { ta_move_h(fta, fel, -1);               ta_nav = 1; }
-                        else if (scancode == 0x4D) { ta_move_h(fta, fel, +1);               ta_nav = 1; }
-                        else if (scancode == 0x48) { ta_move_v(fta, fel, -1);               ta_nav = 1; }
-                        else if (scancode == 0x50) { ta_move_v(fta, fel, +1);               ta_nav = 1; }
-                        else if (scancode == 0x49) { ta_move_v(fta, fel, -ta_visible(fel)); ta_nav = 1; }
-                        else if (scancode == 0x51) { ta_move_v(fta, fel, +ta_visible(fel)); ta_nav = 1; }
-                        if (ta_nav) { blink_counter = 0; refresh_requested = 1; }
-                    }
+                PD_ADD(" | packets "); PD_NUM(mouse_packets);
+                PD_ADD(", last dx "); PD_NUM(mouse_last_dx + 1000); PD_ADD("-1000 dy "); PD_NUM(mouse_last_dy + 1000);
+                PD_ADD("-1000 buttons "); PD_NUM(mouse_last_b);
+                print_term(m);
+                // how long each processor has waited for the kernel's lock
+                // (in 1024s of TSC cycles; tsc_kc_tick of them make a tick)
+                m[0] = 0;
+                PD_ADD("procdump: lock wait (ticks):");
+                for (int c = 0; c < CPU_MAX; c++) {
+                    if (!cpus_k[c].online) continue;
+                    PD_ADD(" cpu"); PD_NUM(c); PD_ADD(" ");
+                    { uint32_t kt = smp_tsc_kc_tick(); PD_NUM(kt ? cpus_k[c].wait_kc / kt : 0); }
                 }
-
-                // =======================================================
-                // NUOVO: FRECCE DIREZIONALI PER LA TEXTBOX
-                // Scancode: 0x4B (Freccia Sinistra), 0x4D (Freccia Destra)
-                // =======================================================
-                if (!ta_nav && scancode == 0x4B) { // Freccia Sinistra
-                    if (focused_window_id != -1 && focused_window_id == top_win) { // Textbox GUI
-                        if (focused_cursor_pos > 0) focused_cursor_pos--;
-                        blink_counter = 0; refresh_requested = 1;
-                    } 
-                    else if (windows[top_win].active && windows[top_win].type == WIN_TYPE_TERMINAL && app_pid == -1) { // Terminale
-                        if (term_cursor > 0) term_cursor--;
-                        blink_counter = 0; refresh_requested = 1;
-                    }
-                }
-                else if (!ta_nav && scancode == 0x4D) { // Freccia Destra
-                    if (focused_window_id != -1 && focused_window_id == top_win) { // Textbox GUI
-                        gui_element_t* el = &windows[focused_window_id].ui_elements[focused_element_idx];
-                        int t_len = 0; while (el->text[t_len] != '\0') t_len++;
-                        if (focused_cursor_pos < t_len) focused_cursor_pos++;
-                        blink_counter = 0; refresh_requested = 1;
-                    } 
-                    else if (windows[top_win].active && windows[top_win].type == WIN_TYPE_TERMINAL && app_pid == -1) { // Terminale
-                        if (term_cursor < term_len) term_cursor++;
-                        blink_counter = 0; refresh_requested = 1;
-                    }
-                }
-
-
-                if (scancode < 128) {
-                    char ascii = scancode_to_ascii[scancode];
-                    
-                    if (ascii != 0) {
-                        // 2. TRADUZIONE SIMBOLI UNIVERSALE (Valida per Kernel e App)
-                        if (shift_pressed) {
-                            if (ascii >= 'a' && ascii <= 'z') ascii -= 32; 
-                            else if (ascii == '1') ascii = '!';
-                            else if (ascii == '9') ascii = '(';
-                            else if (ascii == '0') ascii = ')';
-                            else if (ascii == '[') ascii = '{';
-                            else if (ascii == ']') ascii = '}';
-                            else if (ascii == ';') ascii = ':';
-                            else if (ascii == ',') ascii = '<';
-                            else if (ascii == '.') ascii = '>';
-                            else if (ascii == '/') ascii = '?';
-                            else if (ascii == '-') ascii = '_';
-                            else if (ascii == '=') ascii = '+';
-                            else if (ascii == '\'') ascii = '"';
-                        }
-                        
-                        // LA PATCH DEFINITIVA ANTI-FANTASMA
-                        if (app_pid > 0) last_key_pressed = ascii;
-                        else last_key_pressed = 0;
-
-
-                        // Un'app grafica che dorme in gui_yield va svegliata anche
-                        // per un tasto, non solo per il mouse: altrimenti leggerebbe
-                        // il tasto soltanto al primo movimento del mouse.
-                        if (app_pid > 0 && process_table[app_pid].waiting_for_input == 2)
-                            process_table[app_pid].waiting_for_input = 0;
-
-                        
-                        // =======================================================
-                        // CASO 0-BIS: STIAMO SCRIVENDO IN UN'AREA MULTILINEA
-                        // =======================================================
-                        {
-                            textarea_t* fta;
-                            gui_element_t* fel;
-                            if (ta_focus(top_win, &fta, &fel)) {
-                                ta_key(fta, fel, ascii);
-                                blink_counter = 0;
-                                refresh_requested = 1;
-                            }
-                        }
-
-                        if (focused_window_id != -1 && focused_window_id == top_win && focused_element_idx != -1 &&
-                            windows[focused_window_id].ui_elements[focused_element_idx].type != 6) {
-                            gui_element_t* el = &windows[focused_window_id].ui_elements[focused_element_idx];
-                            
-                            int t_len = 0; 
-                            while (el->text[t_len] != '\0') t_len++;
-                            
-                            // BACKSPACE: Cancelliamo la lettera PRIMA del cursore
-                            if (ascii == '\b') {
-                                if (focused_cursor_pos > 0) {
-                                    // Spostiamo tutto l'array a sinistra (incluso il terminatore \0)
-                                    for (int k = focused_cursor_pos; k <= t_len; k++) {
-                                        el->text[k - 1] = el->text[k];
-                                    }
-                                    focused_cursor_pos--;
-                                }
-                            } 
-                            // CARATTERI NORMALI: Inseriamo esattamente in mezzo
-                            else if (ascii >= 32 && ascii <= 126) {
-                                int max_chars = el->color2; 
-                                if (max_chars <= 0 || max_chars > 250) max_chars = 250;
-                                
-                                if (t_len < max_chars) {
-                                    // Spostiamo tutto l'array a destra per fare spazio (incluso il \0)
-                                    for (int k = t_len; k >= focused_cursor_pos; k--) {
-                                        el->text[k + 1] = el->text[k];
-                                    }
-                                    el->text[focused_cursor_pos] = ascii;
-                                    focused_cursor_pos++;
-                                }
-                            }
-                            
-                            blink_counter = 0; // Teniamo il cursore acceso mentre digitiamo
-                            refresh_requested = 1; 
-                        }
-
-                        // CASO 1: STIAMO SCRIVENDO DENTRO UN'APP
-                        if (app_pid > 0 && process_table[app_pid].waiting_for_input) {
-                            
-                            // ==========================================
-                            // Montiamo la Page Table dell'App
-                            // prima di scrivere nel suo buffer (Ring 3)!
-                            // ==========================================
-                            uint32_t flags;
-                            asm volatile("pushf \n pop %0 \n cli" : "=r"(flags));
-                            
-                            // Colleghiamo l'indirizzo 0x40000000 alla RAM vera di questa App
-                            page_directory[256] = ((uint32_t)process_table[app_pid].page_table) | 0x07;
-                            asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax"); // Flush TLB
-
-
-                            if (ascii == '\n') {
-                                process_table[app_pid].input_buffer[process_table[app_pid].input_idx] = '\0';
-                                
-                                int old_pid = current_pid; current_pid = app_pid; 
-                                print_term(""); 
-                                current_pid = old_pid;
-                                
-                                process_table[app_pid].waiting_for_input = 0; 
-                            }
-                            else if (ascii == '\b') {
-                                if (process_table[app_pid].input_idx > 0) {
-                                    process_table[app_pid].input_idx--;
-                                    process_table[app_pid].input_buffer[process_table[app_pid].input_idx] = '\0';
-                                    
-                                    int last_row = windows[top_win].t_head - 1;
-                                    if (last_row < 0) last_row = TERM_MAX_ROWS - 1;
-                                    windows[top_win].t_history[last_row][process_table[app_pid].input_idx + 2] = '\0'; 
-                                }
-                            }
-                            else if (ascii >= 32 && ascii <= 126 && process_table[app_pid].input_idx < process_table[app_pid].input_max - 1) {
-                                process_table[app_pid].input_buffer[process_table[app_pid].input_idx] = ascii;
-                                process_table[app_pid].input_idx++;
-                                process_table[app_pid].input_buffer[process_table[app_pid].input_idx] = '\0';
-                                
-                                int last_row = windows[top_win].t_head - 1;
-                                if (last_row < 0) last_row = TERM_MAX_ROWS - 1;
-                                windows[top_win].t_history[last_row][process_table[app_pid].input_idx + 1] = ascii;
-                                windows[top_win].t_history[last_row][process_table[app_pid].input_idx + 2] = '\0';
-                            }
-
-                            // ==========================================
-                            // FINE ZONA CRITICA: Smontiamo la Page Table dell'App
-                            // e riaccendiamo gli interrupt
-                            // ==========================================
-                            page_directory[256] = 0;
-                            asm volatile("mov %%cr3, %%eax; mov %%eax, %%cr3" ::: "eax");
-                            asm volatile("push %0 \n popf" :: "r"(flags));
-                        }
-                        // CASO 2: STIAMO SCRIVENDO NEL TERMINALE DEL KERNEL
-                        else if (top_win != -1 && windows[top_win].active && windows[top_win].type == WIN_TYPE_TERMINAL && app_pid == -1) {
-                            if (ascii == '\b') {
-                                if (term_cursor > 0) {
-                                    // Spostiamo tutto l'array a sinistra (sovrascrivendo la lettera)
-                                    for (int k = term_cursor; k <= term_len; k++) {
-                                        term_buffer[k - 1] = term_buffer[k];
-                                    }
-                                    term_cursor--;
-                                    term_len--;
-                                }
-                            }
-                            else if (ascii == '\n') {
-                                term_buffer[term_len] = '\0';
-                                
-                                char echo_buf[260]; // Espanso per contenere i nuovi comandi massicci
-                                echo_buf[0] = '>'; echo_buf[1] = ' '; 
-                                int e_idx = 2;
-                                for(int i=0; i<term_len && e_idx < 258; i++) echo_buf[e_idx++] = term_buffer[i];
-                                echo_buf[e_idx] = '\0';
-                                
-                                if (term_len > 0) print_term(echo_buf); 
-                                
-                                // =======================================================
-                                // MACCHINA A STATI: INTERCETTAZIONE RISPOSTA (y/n)
-                                // =======================================================
-                                if (pending_rmdir == 1) {
-                                    if (term_buffer[0] == 'y' || term_buffer[0] == 'Y') {
-                                        print_term("Inizio protocollo di annientamento ricorsivo...");
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-                                        
-                                        // CHIAMATA ALLA VERA API DEL KERNEL!
-                                        int res = ext2_remove_directory(pending_rmdir_path);
-                                        
-                                        if (res == 1) print_term("SUCCESSO! Cartella e contenuto vaporizzati.");
-                                        else if (res == -1) print_term("ERRORE: Il percorso punta a un file. Usa 'rm'.");
-                                        else print_term("ERRORE: Impossibile eliminare (percorso errato).");
-                                        
-                                        pending_rmdir = 0;
-                                    }
-                                    else if (term_buffer[0] == 'n' || term_buffer[0] == 'N') {
-                                        print_term("Operazione annullata. La cartella e' salva.");
-                                        pending_rmdir = 0;
-                                    } 
-                                    else {
-                                        print_term("Rispondi 'y' per confermare o 'n' per annullare.");
-                                    }
-                                    
-                                    term_len = 0;
-                                    term_cursor = 0; 
-                                    continue; // Salta tutti gli altri comandi
-                                }
-
-
-                                if (term_buffer[0] == 'h' && term_buffer[1] == 'e' && term_buffer[2] == 'l' && term_buffer[3] == 'p') {
-                                    
-                                    print_term("===== AIUTO DI SISTEMA (ANTE-M OS) =====");
-                                    print_term(" - help : Mostra questo menu");
-                                    print_term("--- FILE SYSTEM ---");
-                                    print_term(" - ls [path]        : Elenca file e directory");
-                                    print_term(" - mkdir [path]     : Crea una nuova cartella");
-                                    print_term(" - rmdir [path]     : Rimuove dir, dub-dir e file");
-                                    print_term(" - cp [file] [path] : copia un file in una cartella");
-                                    print_term(" - cat [path]       : Legge il contenuto di un file");
-                                    print_term(" - rm [path]        : Elimina file (non cartelle)");
-                                    print_term(" - fsinfo           : Statistiche disco Ext2");
-                                    print_term("--- SISTEMA E MULTITASKING ---");
-                                    print_term(" - run [app]        : Lancia eseguibile .edxi");
-                                    print_term(" - ps               : Lista processi attivi");
-                                    print_term(" - kill [PID]       : Termina un processo");
-                                    print_term(" - meminfo          : Stato Heap e RAM Kernel");
-                                    print_term(" - time             : Data e ora dal chip CMOS");
-                                    print_term(" - pci              : Scansione bus PCI");
-                                    print_term(" - info / clear     : Info sistema / Pulisci");
-                                    print_term("=========================================");
-
-                                }
-
-                                // COMANDO THEME (Carica un file JSON e applica i colori)
-                                else if (term_buffer[0] == 't' && term_buffer[1] == 'h' && term_buffer[2] == 'e' && term_buffer[3] == 'm' && term_buffer[4] == 'e' && term_buffer[5] == ' ') {
-                                    char theme_path[64];
-                                    int t_idx = 0; int idx = 6;
-                                    
-                                    // Aggiungiamo lo slash iniziale se manca
-                                    if (term_buffer[idx] != '/') theme_path[t_idx++] = '/';
-                                    
-                                    while(term_buffer[idx] != '\0' && term_buffer[idx] != ' ' && t_idx < 63) {
-                                        theme_path[t_idx++] = term_buffer[idx++];
-                                    }
-                                    theme_path[t_idx] = '\0';
-                                    
-                                    print_term("Applicazione Tema Grafico in corso...");
-                                    render_desktop(mouse_x, mouse_y, is_clicking); // Render forza visiva
-                                    
-                                    if (load_theme(theme_path)) {
-                                        print_term("SUCCESSO! Tema applicato.");
-                                    } else {
-                                        print_term("ERRORE: Tema non trovato o file JSON non valido.");
-                                    }
-                                }
-
-                                else if (term_buffer[0] == 'i' && term_buffer[1] == 'n' && term_buffer[2] == 'f' && term_buffer[3] == 'o') {
-                                    print_term("Ante-Millennium OS v0.1 - Architettura x86");
-                                    print_term("Alpha - Build 110");
-                                    print_term("Developed by Alberto Sanfelice");
-                                    print_term("511utilities.org");
-                                }
-                                else if (term_buffer[0] == 'c' && term_buffer[1] == 'l' && term_buffer[2] == 'e' && term_buffer[3] == 'a' && term_buffer[4] == 'r') {
-                                    for(int i=0; i<TERM_MAX_ROWS; i++) term_history[i][0] = '\0'; 
-                                }
-                                else if (term_buffer[0] == 'r' && term_buffer[1] == 'e' && term_buffer[2] == 'a' && term_buffer[3] == 'd' && term_buffer[4] == '\0') {
-                                    print_term("Lettura disco in corso...");
-                                    render_desktop(mouse_x, mouse_y, is_clicking);
-                                    
-                                    uint8_t sector_buffer[512]; 
-                                    if (ata_read_sector(0, sector_buffer)) {
-                                        char disk_msg[55];
-                                        int i;
-                                        for(i = 0; i < 50; i++) {
-                                            if (sector_buffer[i] >= 32 && sector_buffer[i] <= 126) disk_msg[i] = sector_buffer[i];
-                                            else disk_msg[i] = '.';
-                                        }
-                                        disk_msg[i] = '\0';
-                                        print_term("Dati LBA 0:");
-                                        print_term(disk_msg);
-                                    } else {
-                                        print_term("ERRORE: Disco non trovato!");
-                                    }
-                                }
-                                else if (term_buffer[0] == 'w' && term_buffer[1] == 'r' && term_buffer[2] == 'i' && term_buffer[3] == 't' && term_buffer[4] == 'e') {
-                                    print_term("Scrittura su disco in corso...");
-                                    render_desktop(mouse_x, mouse_y, is_clicking);
-                                    
-                                    uint8_t sector_buffer[512]; 
-                                    for(int i=0; i<512; i++) {sector_buffer[i] = 0;}
-
-                                    int i = 6;
-                                    int buf_idx = 0;
-                                    while(term_buffer[i] != '\0' && buf_idx < 511) {
-                                        sector_buffer[buf_idx] = term_buffer[i];
-                                        i++;
-                                        buf_idx++;
-                                    }
-
-                                    if (ata_write_sector(1, sector_buffer)) {
-                                        print_term("SUCCESSO: Dati incisi sul disco!");
-                                    } else {
-                                        print_term("ERRORE: Scrittura fallita.");
-                                    }
-                                }
-                                else if (term_buffer[0] == 'r' && term_buffer[1] == 'e' && term_buffer[2] == 'a' && term_buffer[3] == 'd' && term_buffer[4] == '1') {
-                                    print_term("Lettura LBA 1 in corso...");
-                                    render_desktop(mouse_x, mouse_y, is_clicking);
-                                    
-                                    uint8_t sector_buffer[512]; 
-                                    if (ata_read_sector(1, sector_buffer)) {
-                                        char disk_msg[55];
-                                        int i;
-                                        for(i = 0; i < 50; i++) {
-                                            if (sector_buffer[i] == 0) break; 
-                                            if (sector_buffer[i] >= 32 && sector_buffer[i] <= 126) disk_msg[i] = sector_buffer[i];
-                                            else disk_msg[i] = '.';
-                                        }
-                                        disk_msg[i] = '\0';
-                                        print_term("Contenuto Settore 1:");
-                                        print_term(disk_msg);
-                                    } else {
-                                        print_term("ERRORE: Lettura fallita.");
-                                    }
-                                }
-                                // COMANDO TIME
-                                else if (term_buffer[0] == 't' && term_buffer[1] == 'i' && term_buffer[2] == 'm' && term_buffer[3] == 'e' && term_buffer[4] == '\0') {
-                                    read_rtc();
-                                    char t_msg[] = "Data e Ora: 00:00:00 - 00/00/2000";
-                                    put_2digits(rtc_hour, t_msg, 12);
-                                    put_2digits(rtc_minute, t_msg, 15);
-                                    put_2digits(rtc_second, t_msg, 18);
-                                    put_2digits(rtc_day, t_msg, 23);
-                                    put_2digits(rtc_month, t_msg, 26);
-                                    if (rtc_year < 80) { t_msg[29] = '2'; t_msg[30] = '0'; } 
-                                    else { t_msg[29] = '1'; t_msg[30] = '9'; }
-                                    put_2digits(rtc_year, t_msg, 31);
-                                    
-                                    print_term(t_msg);
-                                }
-                            
-                                // COMANDO HTTP (Prova TCP verso Ollama)
-                                else if (term_buffer[0] == 'h' && term_buffer[1] == 't' && term_buffer[2] == 't' &&
-                                         term_buffer[3] == 'p' && term_buffer[4] == '\0') {
-                                    net_http_test();
-                                }
-
-                                // COMANDO PING (Prova la rete verso il Mac)
-                                else if (term_buffer[0] == 'p' && term_buffer[1] == 'i' && term_buffer[2] == 'n' &&
-                                         term_buffer[3] == 'g' && term_buffer[4] == '\0') {
-                                    net_ping();
-                                }
-
-                                // COMANDO NET (Stato della scheda di rete)
-                                else if (term_buffer[0] == 'n' && term_buffer[1] == 'e' && term_buffer[2] == 't' && term_buffer[3] == '\0') {
-                                    net_report();
-                                }
-
-                                // COMANDO ARPING (Primo pacchetto verso il mondo esterno)
-                                else if (term_buffer[0] == 'a' && term_buffer[1] == 'r' && term_buffer[2] == 'p' &&
-                                         term_buffer[3] == 'i' && term_buffer[4] == 'n' && term_buffer[5] == 'g' &&
-                                         term_buffer[6] == '\0') {
-                                    net_arping();
-                                }
-
-                                // COMANDO PCI (Scansione hardware)
-                                else if (term_buffer[0] == 'p' && term_buffer[1] == 'c' && term_buffer[2] == 'i' && term_buffer[3] == '\0') {
-                                    pci_scan();
-                                }
-
-
-                                // COMANDO FSINFO (Interroga il file system ext2)
-                                else if (term_buffer[0] == 'f' && term_buffer[1] == 's' && term_buffer[2] == 'i' && term_buffer[3] == 'n' && term_buffer[4] == 'f' && term_buffer[5] == 'o') {
-                                    uint8_t sector_buffer[512] = {0}; 
-                                    
-                                    // Leggiamo LBA 2 (che contiene il Byte 1024)
-                                    if (ata_read_sector(2, sector_buffer)) {
-                                        
-                                        // IL TRUCCO ANTI-COMPILATORE: Copia manuale della memoria
-                                        ext2_superblock_t sb;
-                                        uint8_t* dst = (uint8_t*)&sb;
-                                        for(size_t i = 0; i < sizeof(ext2_superblock_t); i++) {
-                                            dst[i] = sector_buffer[i];
-                                        }
-                                        
-                                        // Ora usiamo 'sb.' invece di 'sb->' perché è una vera variabile!
-                                        if (sb.s_magic == 0xEF53) {
-                                            print_term("Rilevato File System EXT2 Valido");
-                                            
-                                            char num_buf[32];
-                                            char msg[64];
-                                            
-                                            // Stampa Inodes
-                                            itoa(sb.s_inodes_count, num_buf);
-                                            msg[0]='\0'; 
-                                            int idx = 0; char* label = "Inodes totali: ";
-                                            while(*label) msg[idx++] = *label++;
-                                            char* val = num_buf;
-                                            while(*val) msg[idx++] = *val++;
-                                            msg[idx] = '\0';
-                                            print_term(msg);
-
-                                            // Stampa Blocchi
-                                            itoa(sb.s_blocks_count, num_buf);
-                                            msg[0]='\0'; idx=0; label = "Blocchi totali: ";
-                                            while(*label) msg[idx++] = *label++;
-                                            val = num_buf;
-                                            while(*val) msg[idx++] = *val++;
-                                            msg[idx] = '\0';
-                                            print_term(msg);
-                                            
-                                        } else {
-                                            print_term("File system sconosciuto o non formattato.");
-                                        }
-                                    } else {
-                                        print_term("ERRORE: Impossibile leggere il disco.");
-                                    }
-                                }
-                                
-                                // COMANDO LS (Esplora la directory specificata, o Root di default)
-                                else if (term_buffer[0] == 'l' && term_buffer[1] == 's' && (term_buffer[2] == '\0' || term_buffer[2] == ' ')) {
-                                    char target_dir[64];
-                                    
-                                    // Se scrivo solo "ls", il percorso di default è "/"
-                                    if (term_buffer[2] == '\0') {
-                                        target_dir[0] = '/'; target_dir[1] = '\0';
-                                    } else {
-                                        int idx = 3;
-                                        int f_idx = 0;
-                                        // Se non metto lo slash iniziale, lo aggiunge il Kernel
-                                        if (term_buffer[idx] != '/') {
-                                            target_dir[f_idx++] = '/';
-                                        }
-                                        while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && f_idx < 63) {
-                                            target_dir[f_idx++] = term_buffer[idx++];
-                                        }
-                                        target_dir[f_idx] = '\0';
-                                    }
-
-                                    // Chiediamo al Path Parser l'Inode della cartella
-                                    uint32_t target_inode_num = ext2_resolve_path(target_dir);
-                                    
-                                    if (target_inode_num == 0) {
-                                        print_term("ERRORE: Cartella inesistente o percorso errato.");
-                                    } else {
-                                        uint8_t sector_buffer[1024] = {0};
-                                        if (ata_read_sector(4, sector_buffer)) {
-                                            ext2_bg_desc_t bgd; uint8_t* dst = (uint8_t*)&bgd;
-                                            for(size_t i=0; i<sizeof(ext2_bg_desc_t); i++) dst[i] = sector_buffer[i];
-                                            uint32_t inode_table_lba = bgd.bg_inode_table * 2;
-                                            
-                                            uint32_t inode_size = 128;
-                                            if (ata_read_sector(inode_table_lba, sector_buffer)) {
-                                                ext2_inode_t root_test; dst = (uint8_t*)&root_test;
-                                                for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[128 + i];
-                                                if ((root_test.i_mode & 0xF000) != 0x4000) inode_size = 256;
-
-                                                // Carichiamo l'Inode della NOSTRA cartella bersaglio!
-                                                uint32_t index = target_inode_num - 1;
-                                                uint32_t sect_off = (index * inode_size) / 512;
-                                                uint32_t in_sect_off = (index * inode_size) % 512;
-
-                                                if (ata_read_sector(inode_table_lba + sect_off, sector_buffer)) {
-                                                    ext2_inode_t target_inode; dst = (uint8_t*)&target_inode;
-                                                    for(size_t i=0; i<sizeof(ext2_inode_t); i++) dst[i] = sector_buffer[in_sect_off + i];
-
-                                                    // Muro di Mattoni: Ci assicuriamo che l'utente non abbia provato a fare "ls file.txt"
-                                                    if ((target_inode.i_mode & 0xF000) == 0x4000) {
-                                                        uint32_t dir_block_lba = target_inode.i_block[0] * 2;
-                                                        
-                                                        if (ata_read_sector(dir_block_lba, sector_buffer) && ata_read_sector(dir_block_lba + 1, sector_buffer + 512)) {
-                                                            char msg_start[100];
-                                                            int s_idx = 0; char* lbl = "Contenuto di ";
-                                                            while(*lbl) msg_start[s_idx++] = *lbl++;
-                                                            char* val = target_dir;
-                                                            while(*val && s_idx < 98) msg_start[s_idx++] = *val++;
-                                                            msg_start[s_idx++] = ':'; msg_start[s_idx] = '\0';
-                                                            print_term(msg_start);
-                                                            
-                                                            uint32_t offset = 0;
-                                                            while (offset < 1024) {
-                                                                ext2_dir_entry_t entry; uint8_t* edst = (uint8_t*)&entry;
-                                                                for(size_t i = 0; i < sizeof(ext2_dir_entry_t); i++) edst[i] = sector_buffer[offset + i];
-                                                                if (entry.inode == 0) break; 
-                                                                
-                                                                char filename[256];
-                                                                for (int k = 0; k < entry.name_len; k++) filename[k] = sector_buffer[offset + 8 + k];
-                                                                filename[entry.name_len] = '\0';
-                                                                
-                                                                char msg[64]; int idx = 0;
-                                                                if (entry.file_type == 2) {
-                                                                    msg[idx++]='['; msg[idx++]='D'; msg[idx++]='I'; msg[idx++]='R'; msg[idx++]=' '; msg[idx++]=']'; msg[idx++]=' ';
-                                                                } else {
-                                                                    int len = entry.name_len; int is_app = 0;
-                                                                    if (len >= 5 && filename[len-5] == '.' && filename[len-4] == 'e' && filename[len-3] == 'd' && filename[len-2] == 'x' && filename[len-1] == 'i') is_app = 1;
-                                                                    if (len >= 4 && filename[len-4] == '.' && filename[len-3] == 'b' && filename[len-2] == 'i' && filename[len-1] == 'n') is_app = 1;
-                                                                    
-                                                                    if (is_app) { msg[idx++]='['; msg[idx++]='A'; msg[idx++]='P'; msg[idx++]='P'; msg[idx++]=' '; msg[idx++]=']'; msg[idx++]=' '; } 
-                                                                    else { msg[idx++]='['; msg[idx++]='F'; msg[idx++]='I'; msg[idx++]='L'; msg[idx++]='E'; msg[idx++]=']'; msg[idx++]=' '; }
-                                                                }
-                                                                
-                                                                val = filename; while(*val && idx < 63) msg[idx++] = *val++;
-                                                                msg[idx] = '\0';
-                                                                print_term(msg);
-                                                                
-                                                                if (entry.rec_len == 0) break;
-                                                                offset += entry.rec_len;
-                                                            }
-                                                        } else print_term("Errore lettura dati Directory.");
-                                                    } else print_term("Errore: Il percorso non e' una cartella.");
-                                                } else print_term("Errore lettura Inode del percorso.");
-                                            } else print_term("Errore lettura Inode Table.");
-                                        } else print_term("Errore lettura BGDT.");
-                                    }
-                                }
-
-                                // COMANDO CAT (Es: "cat /users/admin/docs/test.txt")
-                                else if (term_buffer[0] == 'c' && term_buffer[1] == 'a' && term_buffer[2] == 't' && term_buffer[3] == ' ') {
-                                    char full_file[64];
-                                    int idx = 4;
-                                    int f_idx = 0;
-                                    
-                                    // Aggiunge lo slash se dimenticato
-                                    if (term_buffer[idx] != '/') full_file[f_idx++] = '/';
-                                    while(term_buffer[idx] != '\0' && term_buffer[idx] != ' ' && f_idx < 63) {
-                                        full_file[f_idx++] = term_buffer[idx++];
-                                    }
-                                    full_file[f_idx] = '\0';
-
-                                    char* file_buf = (char*)kmalloc(4096); // Usiamo l'Heap del Kernel in sicurezza
-                                    if (file_buf) {
-                                        // Lasciamo fare TUTTO il lavoro sporco alla nuova API!
-                                        if (ext2_read_file(full_file, file_buf, 4095, 0)) {
-                                            print_term("--- INIZIO FILE ---");
-                                            char line_buf[513];
-                                            int line_idx = 0;
-                                            for(int j=0; file_buf[j] != '\0'; j++) {
-                                                char c = file_buf[j];
-                                                if (c == '\n') {
-                                                    line_buf[line_idx] = '\0';
-                                                    print_term(line_buf);
-                                                    line_idx = 0;
-                                                } else if (c >= 32 && c <= 126 && line_idx < 512) {
-                                                    line_buf[line_idx++] = c;
-                                                }
-                                            }
-                                            if (line_idx > 0) {
-                                                line_buf[line_idx] = '\0';
-                                                print_term(line_buf);
-                                            }
-                                            print_term("--- FINE FILE ---");
-                                        } else {
-                                            print_term("ERRORE: File non trovato o percorso errato.");
-                                        }
-                                        kfree(file_buf);
-                                    } else {
-                                        print_term("ERRORE: RAM insufficiente per cat.");
-                                    }
-                                }
-
-                                // COMANDO MEMINFO (Stato della RAM)
-                                else if (term_buffer[0] == 'm' && term_buffer[1] == 'e' && term_buffer[2] == 'm' && term_buffer[3] == 'i' && term_buffer[4] == 'n' && term_buffer[5] == 'f' && term_buffer[6] == 'o') {
-                                    
-                                    // 1. STATISTICHE HEAP DEL KERNEL (kmalloc)
-                                    size_t total_free_k = 0;
-                                    size_t total_used_k = 0;
-                                    mem_block_t* current = heap_head;
-                                    while (current != NULL) {
-                                        if (current->is_free) total_free_k += current->size;
-                                        else total_used_k += current->size;
-                                        current = current->next;
-                                    }
-                                    
-                                    // 2. STATISTICHE RAM FISICA DELLE APP (Demand Paging / PFA)
-                                    uint32_t pfa_free_frames = 0;
-                                    uint32_t pfa_used_frames = 0;
-                                    for (uint32_t i = 0; i < (pfa_max_frames / 32) + 1; i++) {
-                                        for (int bit = 0; bit < 32; bit++) {
-                                            uint32_t frame_index = (i * 32) + bit;
-                                            if (frame_index >= pfa_max_frames) break; // Non contare l'esubero
-                                            
-                                            if ((pfa_bitmap[i] & (1 << bit)) == 0) pfa_free_frames++;
-                                            else pfa_used_frames++;
-                                        }
-                                    }
-                                    
-                                    // Convertiamo i frame in Megabyte per una lettura più facile
-                                    uint32_t pfa_free_mb = (pfa_free_frames * 4096) / (1024 * 1024);
-                                    uint32_t pfa_used_mb = (pfa_used_frames * 4096) / (1024 * 1024);
-                                    
-                                    char num_buf[32];
-                                    char msg[64];
-                                    
-                                    print_term("=== STATO DELLA MEMORIA (III-M OS) ===");
-                                    print_term("[ RING 0 - KERNEL HEAP ]");
-                                    
-                                    itoa(total_used_k, num_buf);
-                                    msg[0]='\0'; int idx=0; char* label = "  Utilizzata (Bytes) : ";
-                                    while(*label) msg[idx++] = *label++;
-                                    char* val = num_buf; while(*val) msg[idx++] = *val++; msg[idx]='\0';
-                                    print_term(msg);
-
-                                    itoa(total_free_k, num_buf);
-                                    msg[0]='\0'; idx=0; label = "  Libera (Bytes)     : ";
-                                    while(*label) msg[idx++] = *label++;
-                                    val = num_buf; while(*val) msg[idx++] = *val++; msg[idx]='\0';
-                                    print_term(msg);
-                                    
-                                    print_term("[ RING 3 - RAM FISICA APP ]");
-                                    
-                                    itoa(pfa_used_mb, num_buf);
-                                    msg[0]='\0'; idx=0; label = "  Utilizzata (MB)    : ";
-                                    while(*label) msg[idx++] = *label++;
-                                    val = num_buf; while(*val) msg[idx++] = *val++; msg[idx]='\0';
-                                    print_term(msg);
-                                    
-                                    itoa(pfa_free_mb, num_buf);
-                                    msg[0]='\0'; idx=0; label = "  Libera (MB)        : ";
-                                    while(*label) msg[idx++] = *label++;
-                                    val = num_buf; while(*val) msg[idx++] = *val++; msg[idx]='\0';
-                                    print_term(msg);
-                                    print_term("=======================================");
-                                }
-                                // COMANDO SYSCALL (Testiamo l'Interrupt Descriptor Table)
-                                else if (term_buffer[0] == 's' && term_buffer[1] == 'y' && term_buffer[2] == 's' && term_buffer[3] == 'c' && term_buffer[4] == 'a' && term_buffer[5] == 'l' && term_buffer[6] == 'l') {
-                                    print_term("Lancio interruzione software 0x80 al processore...");
-                                    
-                                    // Chiamata Assembly pura che blocca la CPU e salta alla nostra IDT
-                                    asm volatile ("int $0x80");
-                                    
-                                    print_term("Ritorno al Terminale avvenuto con successo.");
-                                }
-                                
-                                
-                                
-                                // COMANDO RUN (Es: "run /editor.edxi" oppure comodamente "run editor.edxi")
-                                else if (term_buffer[0] == 'r' && term_buffer[1] == 'u' && term_buffer[2] == 'n' && term_buffer[3] == ' ') {
-                                    char target_file[64];
-                                    int t_idx = 0; int idx = 4;
-                                    
-                                    // Se l'utente non ha messo lo slash iniziale, aggiungiamo solo '/'
-                                    // in modo da cercare l'app nella Root, coerentemente con gli altri comandi.
-                                    if (term_buffer[idx] != '/') {
-                                        target_file[t_idx++] = '/';
-                                    }
-                                    
-                                    while(term_buffer[idx] != '\0' && t_idx < 63) {
-                                        target_file[t_idx++] = term_buffer[idx++];
-                                    }
-                                    target_file[t_idx] = '\0';
-
-                                    int is_bin = 0;
-                                    int is_edxi = 0;
-                                    if (t_idx >= 4 && target_file[t_idx-4] == '.' && target_file[t_idx-3] == 'b' && target_file[t_idx-2] == 'i' && target_file[t_idx-1] == 'n') is_bin = 1;
-                                    if (t_idx >= 5 && target_file[t_idx-5] == '.' && target_file[t_idx-4] == 'e' && target_file[t_idx-3] == 'd' && target_file[t_idx-2] == 'x' && target_file[t_idx-1] == 'i') is_edxi = 1;
-
-                                    if (!is_bin && !is_edxi) {
-                                        print_term("ERRORE: Formato non supportato. Usa .bin o .edxi");
-                                    } 
-                                    else {
-                                        // Diamo 2 Megabyte di RAM all'app per girare e fare le malloc in comodità
-                                        //int total_ram_for_app = 2048 * 1024;
-                                        // 1. Creiamo la Page Table privata per questa App (4KB)
-                                        uint32_t* app_pt = (uint32_t*)kmalloc(4096);
-
-                                        if (app_pt) {
-                                            // Puliamo la tabella (tutto non mappato)
-                                            for(int k=0; k<1024; k++) app_pt[k] = 0;
-
-                                            // 2. Leggiamo il file in un buffer temporaneo del Kernel
-                                            uint32_t actual_size = 0;
-                                            void* temp_buffer = kmalloc(2000000); // Alzato a 2 MB per reggere TCC!
-                                            
-                                            if (temp_buffer && ext2_read_file(target_file, (char*)temp_buffer, 2000000, &actual_size)) {
-                                                
-                                                // 3. Quanti frame fisici servono ESATTAMENTE per il codice dell'app?
-                                                uint32_t frames_needed = (actual_size / 4096) + 1;
-                                                
-                                                // 4. Allochiamo e mappiamo solo lo stretto necessario!
-                                                for(uint32_t f = 0; f < frames_needed; f++) {
-                                                    uint32_t phys_frame = pfa_alloc_frame();
-                                                    app_pt[f] = phys_frame | 0x07; // Present, R/W, User Ring 3
-                                                    
-                                                    // Copiamo i dati dal buffer temporaneo al frame fisico
-                                                    uint8_t* dest = (uint8_t*)phys_frame; // Identity mapping ci permette di scriverci direttamente
-                                                    uint8_t* src = (uint8_t*)temp_buffer + (f * 4096);
-                                                    for(int b = 0; b < 4096; b++) {
-                                                        if ((f * 4096 + b) < actual_size) {
-                                                            dest[b] = src[b];
-                                                        } else {
-                                                            dest[b] = 0; // AZZERIAMO LA CODA DEL FRAME (Fondamentale per la .bss)
-                                                        }
-                                                    }
-                                                }
-                                                
-                                                kfree(temp_buffer); // Finito! Liberiamo il buffer temporaneo
-
-                                                // Puntiamo al primo frame fisico per leggere l'header EDXI
-                                                uint8_t* mem_ptr = (uint8_t*)(app_pt[0] & 0xFFFFF000); 
-
-                                                // === IL PARSER DELL'HEADER EDXI UNIFICATO ===
-                                                int is_gui = 0;
-                                                int is_virtual = 0; 
-                                                uint32_t entry_offset = 0;
-                                                
-                                                if (is_edxi) {
-                                                    if (mem_ptr[0] == 'E' && mem_ptr[1] == 'D' && mem_ptr[2] == 'X' && mem_ptr[3] == 'I') {
-                                                        if (mem_ptr[4] == 1) is_gui = 1;
-                                                        if (mem_ptr[5] == 1) is_virtual = 1; 
-                                                        entry_offset = 16; 
-                                                    } else {
-                                                        print_term("ERRORE: File .edxi corrotto.");
-                                                        // Se l'app fallisce, dobbiamo pulire subito!
-                                                        for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                                                        kfree(app_pt);
-                                                        continue; 
-                                                    }
-                                                }
-                                                
-                                                if (!is_virtual || !is_edxi) {
-                                                    print_term("SICUREZZA: App obsoleta (Ring 0). Esecuzione bloccata!");
-                                                    for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                                                    kfree(app_pt);
-                                                    continue;
-                                                }
-                                                
-                                                print_term("Lancio Eseguibile (Demand Paging Attivo)...");
-
-                                                // Il Pointer in Assembly rimane lo stesso (L'offset virtuale fisso a 0x40000010)
-                                                void (*app_func)(void) = (void (*)(void))(0x40000000 + entry_offset);
-                                                
-                                                int new_pid = get_free_pid();
-                                                if (new_pid != -1) {
-                                                    if (is_gui) {
-                                                        int app_win_id = open_window(WIN_TYPE_APP_GUI, target_file, 150, 150, 400, 300, new_pid);
-                                                        create_process(app_func, app_win_id, app_pt, is_virtual, top_win, new_pid); 
-                                                    } else {
-                                                        create_process(app_func, window_order[0], app_pt, is_virtual, top_win, new_pid);
-                                                    }
-                                                } else {
-                                                    print_term("ERRORE: Raggiunto il limite massimo di processi attivi.");
-                                                    for(uint32_t f = 0; f < frames_needed; f++) pfa_free_frame(app_pt[f] & 0xFFFFF000);
-                                                    kfree(app_pt);
-                                                }
-                                            } else {
-                                                print_term("Errore: Impossibile leggere il file o percorso errato.");
-                                                if (temp_buffer) kfree(temp_buffer);
-                                                kfree(app_pt);
-                                            }
-                                        } else {
-                                            print_term("Errore: Impossibile creare la Page Table!");
-                                        }
-                                    }
-                                }
-
-
-                                // COMANDO PS (Lista i processi in esecuzione)
-                                else if (term_buffer[0] == 'p' && term_buffer[1] == 's' && term_buffer[2] == '\0') {
-                                    print_term("PID | WIN | STATO");
-                                    print_term("-------------------");
-                                    
-                                    int found = 0;
-                                    for (int p = 1; p < MAX_PROCESSES; p++) {
-                                        if (process_table[p].active) {
-                                            found = 1;
-                                            char msg[64];
-                                            
-                                            // Assembliamo la stringa a mano per non usare librerie esterne
-                                            msg[0] = ' '; itoa(p, msg + 1);
-                                            int len = 0; while(msg[len]) len++;
-                                            while(len < 6) msg[len++] = ' ';
-                                            msg[len++] = '|'; msg[len++] = ' ';
-                                            
-                                            itoa(process_table[p].linked_window, msg + len);
-                                            while(msg[len]) len++;
-                                            while(len < 12) msg[len++] = ' ';
-                                            msg[len++] = '|'; msg[len++] = ' ';
-                                            
-                                            if (process_table[p].waiting_for_input) {
-                                                msg[len++]='S'; msg[len++]='L'; msg[len++]='E'; msg[len++]='E'; msg[len++]='P';
-                                            } else {
-                                                msg[len++]='R'; msg[len++]='U'; msg[len++]='N';
-                                            }
-                                            msg[len] = '\0';
-                                            print_term(msg);
-                                        }
-                                    }
-                                    if (!found) print_term("Nessuna app in background.");
-                                }
-                                
-                                // COMANDO KILL (Es: "kill 2")
-                                else if (term_buffer[0] == 'k' && term_buffer[1] == 'i' && term_buffer[2] == 'l' && term_buffer[3] == 'l' && term_buffer[4] == ' ') {
-                                    int pid_to_kill = 0;
-                                    int idx = 5;
-                                    
-                                    // Estraiamo il numero digitato dall'utente
-                                    while (term_buffer[idx] >= '0' && term_buffer[idx] <= '9') {
-                                        pid_to_kill = pid_to_kill * 10 + (term_buffer[idx] - '0');
-                                        idx++;
-                                    }
-                                    
-                                    // Se il processo esiste ed è un'app (PID > 0), lo annientiamo
-                                    if (pid_to_kill > 0 && pid_to_kill < MAX_PROCESSES && process_table[pid_to_kill].active) {
-                                        // Come ogni altra chiusura: anche le sue finestre
-                                        // se ne vanno, e la taskbar torna a posto
-                                        close_app(pid_to_kill);
-
-                                        print_term("SUCCESSO: Processo terminato e RAM liberata.");
-                                    } else {
-                                        print_term("ERRORE: PID non valido o app non trovata.");
-                                    }
-                                }
-
-                                
-                                // COMANDO ALLOC (Testiamo l'allocazione di Blocchi e Inode)
-                                else if (term_buffer[0] == 'a' && term_buffer[1] == 'l' && term_buffer[2] == 'l' && term_buffer[3] == 'o' && term_buffer[4] == 'c') {
-                                    print_term("Ricerca di spazio e Inode liberi...");
-                                    render_desktop(mouse_x, mouse_y, is_clicking); 
-                                    
-                                    uint32_t free_block = ext2_allocate_block();
-                                    uint32_t free_inode = ext2_allocate_inode();
-                                    
-                                    if (free_block > 0 && free_inode > 0) {
-                                        char msg1[64]; char num1[32];
-                                        itoa(free_block, num1);
-                                        msg1[0]='\0'; int idx=0; char* label1 = "-> Blocco Dati prenotato: n. ";
-                                        while(*label1) msg1[idx++] = *label1++;
-                                        char* val1 = num1; while(*val1) msg1[idx++] = *val1++; msg1[idx]='\0';
-                                        print_term(msg1);
-
-                                        char msg2[64]; char num2[32];
-                                        itoa(free_inode, num2);
-                                        msg2[0]='\0'; idx=0; char* label2 = "-> Inode prenotato: n. ";
-                                        while(*label2) msg2[idx++] = *label2++;
-                                        char* val2 = num2; while(*val2) msg2[idx++] = *val2++; msg2[idx]='\0';
-                                        print_term(msg2);
-                                        
-                                        print_term("Mappe del disco aggiornate permanentemente.");
-                                    } else {
-                                        print_term("ERRORE: Disco pieno o corrotto.");
-                                    }
-                                }
-                                
-                                // COMANDO CREATE (Es: "create /users/admin/docs/ciao.txt testo")
-                                else if (term_buffer[0] == 'c' && term_buffer[1] == 'r' && term_buffer[2] == 'e' && term_buffer[3] == 'a' && term_buffer[4] == 't' && term_buffer[5] == 'e' && term_buffer[6] == ' ') {
-                                    char full_file[64];
-                                    char filedata[256];
-                                    int idx = 7;
-                                    int f_idx = 0;
-                                    
-                                    if (term_buffer[idx] != '/') full_file[f_idx++] = '/';
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && f_idx < 63) {
-                                        full_file[f_idx++] = term_buffer[idx++];
-                                    }
-                                    full_file[f_idx] = '\0';
-                                    
-                                    if (term_buffer[idx] == ' ') idx++; 
-                                    
-                                    int d_idx = 0;
-                                    while (term_buffer[idx] != '\0' && d_idx < 255) {
-                                        filedata[d_idx++] = term_buffer[idx++];
-                                    }
-                                    filedata[d_idx] = '\0';
-                                    
-                                    if (f_idx > 1 && d_idx > 0) {
-                                        print_term("Creazione file in corso...");
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-                                        
-                                        int create_res = ext2_write_file(full_file, filedata, d_idx);
-                                        if (create_res == 1) {
-                                            print_term("SUCCESSO! File creato.");
-                                        } else if (create_res == -1) {
-                                            print_term("ERRORE: Nome duplicato in questa cartella!");
-                                        } else if (create_res == -2) {
-                                            print_term("ERRORE: La cartella madre non esiste!");
-                                        } else {
-                                            print_term("ERRORE: Impossibile creare il file.");
-                                        }
-                                    } else {
-                                        print_term("Sintassi: create /percorso/nome.txt testodelinserire");
-                                    }
-                                }
-                                
-                                // COMANDO MKDIR (Es: "mkdir /users/admin")
-                                else if (term_buffer[0] == 'm' && term_buffer[1] == 'k' && term_buffer[2] == 'd' && term_buffer[3] == 'i' && term_buffer[4] == 'r' && term_buffer[5] == ' ') {
-                                    char full_dir[64];
-                                    int idx = 6;
-                                    int f_idx = 0;
-                                    
-                                    // Se l'utente non ha messo lo slash, lo aggiungiamo noi (crea nella Root)
-                                    if (term_buffer[idx] != '/') {
-                                        full_dir[f_idx++] = '/';
-                                    }
-                                    
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && f_idx < 63) {
-                                        full_dir[f_idx++] = term_buffer[idx++];
-                                    }
-                                    full_dir[f_idx] = '\0';
-                                    
-                                    if (f_idx > 1) { // 1 perché c'è sempre almeno lo '/'
-                                        print_term("Creazione directory in corso...");
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-                                        
-                                        int mkdir_res = ext2_make_directory(full_dir);
-                                        if (mkdir_res == 1) {
-                                            print_term("SUCCESSO! Cartella creata. Digita 'ls' per vederla.");
-                                        } else if (mkdir_res == -1) {
-                                            print_term("ERRORE: Un file o cartella con questo nome esiste gia'!");
-                                        } else if (mkdir_res == -2) {
-                                            print_term("ERRORE: La cartella madre non esiste nel percorso specificato!");
-                                        } else {
-                                            print_term("ERRORE: Impossibile creare la cartella.");
-                                        }
-                                    } else {
-                                        print_term("Sintassi: mkdir /percorso/nomecartella");
-                                    }
-                                }
-
-                                // COMANDO RM (Es: "rm /users/admin/docs/test.txt")
-                                else if (term_buffer[0] == 'r' && term_buffer[1] == 'm' && term_buffer[2] == ' ') {
-                                    char full_file[64];
-                                    int idx = 3;
-                                    int f_idx = 0;
-                                    
-                                    if (term_buffer[idx] != '/') full_file[f_idx++] = '/';
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && f_idx < 63) {
-                                        full_file[f_idx++] = term_buffer[idx++];
-                                    }
-                                    full_file[f_idx] = '\0';
-                                    
-                                    if (f_idx > 1) {
-                                        print_term("Eliminazione file in corso...");
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-                                        
-                                        int rm_result = ext2_delete_file(full_file);
-                                        
-                                        if (rm_result == 1) {
-                                            print_term("SUCCESSO! File e spazio riciclato correttamente.");
-                                        } else if (rm_result == -1) {
-                                            print_term("ERRORE: Impossibile eliminare una directory con 'rm'.");
-                                        } else {
-                                            print_term("ERRORE: File non trovato o percorso errato.");
-                                        }
-                                    } else {
-                                        print_term("Sintassi: rm /percorso/nomefile.txt");
-                                    }
-                                }
-
-                                // COMANDO RMDIR (Es: "rmdir /cartella/sottocartella")
-                                else if (term_buffer[0] == 'r' && term_buffer[1] == 'm' && term_buffer[2] == 'd' && term_buffer[3] == 'i' && term_buffer[4] == 'r' && term_buffer[5] == ' ') {
-                                    int idx = 6;
-                                    int f_idx = 0;
-                                    
-                                    // Aggiungiamo lo slash alla radice se manca
-                                    if (term_buffer[idx] != '/') pending_rmdir_path[f_idx++] = '/';
-                                    
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && f_idx < 63) {
-                                        pending_rmdir_path[f_idx++] = term_buffer[idx++];
-                                    }
-                                    pending_rmdir_path[f_idx] = '\0';
-                                    
-                                    // Se ha digitato almeno una lettera oltre allo slash (per non fargli cancellare la root '/')
-                                    if (f_idx > 1) {
-                                        pending_rmdir = 1; // Attiviamo lo stato di allerta
-                                        print_term("ATTENZIONE: Sei sicuro di voler eliminare la cartella");
-                                        print_term("e TUTTO il suo contenuto ricorsivamente? (y/n)");
-                                    } else {
-                                        print_term("Sintassi: rmdir /percorso/nomecartella");
-                                    }
-                                }
-
-                                
-                                // COMANDO CP (Copia file) Es: "cp /cartella/file.txt /dest"
-                                else if (term_buffer[0] == 'c' && term_buffer[1] == 'p' && term_buffer[2] == ' ') {
-                                    char src_path[128];
-                                    char dest_dir[128];
-                                    char filename[64];
-                                    int idx = 3;
-                                    int s_idx = 0, d_idx = 0, f_idx = 0;
-
-                                    // 1. Estraiamo il percorso del file sorgente
-                                    if (term_buffer[idx] != '/') src_path[s_idx++] = '/';
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && s_idx < 127) {
-                                        src_path[s_idx++] = term_buffer[idx++];
-                                    }
-                                    src_path[s_idx] = '\0';
-
-                                    // 2. Estraiamo la cartella di destinazione
-                                    if (term_buffer[idx] == ' ') idx++;
-                                    if (term_buffer[idx] != '/') dest_dir[d_idx++] = '/';
-                                    while (term_buffer[idx] != ' ' && term_buffer[idx] != '\0' && d_idx < 127) {
-                                        dest_dir[d_idx++] = term_buffer[idx++];
-                                    }
-                                    dest_dir[d_idx] = '\0';
-
-                                    if (s_idx > 1 && d_idx > 1) {
-                                        // 3. Estraiamo solo il NOME del file dalla sorgente (es: "logo.bmp")
-                                        int last_slash = -1;
-                                        for (int i = 0; i < s_idx; i++) {
-                                            if (src_path[i] == '/') last_slash = i;
-                                        }
-                                        for (int i = last_slash + 1; i < s_idx; i++) {
-                                            filename[f_idx++] = src_path[i];
-                                        }
-                                        filename[f_idx] = '\0';
-
-                                        // 4. Creiamo il percorso di destinazione finale
-                                        char final_dest[256];
-                                        int fd_idx = 0;
-                                        for (int i = 0; i < d_idx; i++) final_dest[fd_idx++] = dest_dir[i];
-                                        if (final_dest[fd_idx - 1] != '/') final_dest[fd_idx++] = '/';
-                                        for (int i = 0; i < f_idx; i++) final_dest[fd_idx++] = filename[i];
-                                        final_dest[fd_idx] = '\0';
-
-                                        print_term("Inizializzazione copia in corso...");
-                                        // Stampiamo le variabili per controllare che il parser funzioni
-                                        char msg_src[150] = "Da: ";
-                                        int m_idx = 4; for(int i=0; src_path[i]; i++) msg_src[m_idx++] = src_path[i]; msg_src[m_idx] = '\0';
-                                        print_term(msg_src);
-                                        
-                                        char msg_dst[150] = "A:  ";
-                                        m_idx = 4; for(int i=0; final_dest[i]; i++) msg_dst[m_idx++] = final_dest[i]; msg_dst[m_idx] = '\0';
-                                        print_term(msg_dst);
-                                        
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-
-                                        int copy_res = ext2_copy_file(src_path, final_dest);
-                                        
-                                        // Forziamo un ridisegno per pulire lo schermo dalla barra scomparsa
-                                        render_desktop(mouse_x, mouse_y, is_clicking); 
-                                        
-                                        // Traduciamo i codici di errore in messaggi testuali per l'utente
-                                        if (copy_res == 1) print_term("SUCCESSO! File copiato.");
-                                        else if (copy_res == -1) print_term("ERRORE: File di destinazione gia' esistente.");
-                                        else if (copy_res == -2) print_term("ERRORE: Cartella di destinazione inesistente.");
-                                        else if (copy_res == -3) print_term("ERRORE: File sorgente inesistente.");
-                                        else if (copy_res == -4) print_term("ERRORE: File troppo grande per la RAM (Max 10MB).");
-                                        else if (copy_res == -5) print_term("ERRORE: RAM del Kernel insufficiente.");
-                                        else if (copy_res == -6) print_term("ERRORE: Disco attualmente occupato. Riprova.");
-                                        else print_term("ERRORE: Scrittura fallita (Disco pieno o corrotto).");
-                                        
-                                    } else {
-                                        print_term("Sintassi: cp /sorgente/file.txt /destinazione");
-                                    }
-                                }
-
-
-                                // COMANDO INSMOD (Carica un Modulo Driver) Es: "insmod /system/drivers/test.drv"
-                                
-                                else if (term_buffer[0] == 'i' && term_buffer[1] == 'n' && term_buffer[2] == 's' && term_buffer[3] == 'm' && term_buffer[4] == 'o' && term_buffer[5] == 'd') {
-                                    
-                                    if (term_buffer[6] == ' ') {
-                                        char drv_path[64];
-                                        int d_idx = 0; int idx = 7;
-                                        
-                                        if (term_buffer[idx] != '/') drv_path[d_idx++] = '/';
-                                        while(term_buffer[idx] != '\0' && term_buffer[idx] != ' ' && d_idx < 63) {
-                                            drv_path[d_idx++] = term_buffer[idx++];
-                                        }
-                                        drv_path[d_idx] = '\0';
-                                        
-                                        print_term("Caricamento Modulo Kernel in corso...");
-                                        render_desktop(mouse_x, mouse_y, is_clicking);
-                                        
-                                        int res = load_driver(drv_path);
-                                        
-                                        if (res == 1) print_term("SUCCESSO! Audio in riproduzione in background!");
-                                        else if (res == 10) print_term("SB16 ERRORE: Scheda non rilevata o spenta.");
-                                        else if (res == 11) print_term("SB16 ERRORE: Memoria RAM DMA esaurita.");
-                                        else if (res == 12) print_term("SB16 ERRORE: Il file /startup.wav non esiste!");
-                                        else if (res == 13) print_term("SB16 ERRORE: Il file audio e' corrotto o vuoto.");
-                                        else if (res == 14) print_term("SB16 ERRORE: Formato errato. Richiesto WAV 8-bit Mono!");
-                                        else if (res == 15) print_term("SB16 ERRORE: Nessun dato audio trovato nel file.");
-                                        else if (res == 0) print_term("Modulo eseguito e scaricato correttamente dalla RAM.");
-                                        else if (res == -1) print_term("ERRORE: Modulo .drv non trovato sul disco.");
-                                        else if (res == -3) print_term("ERRORE: Memoria Kernel insufficiente.");
-                                        else print_term("ERRORE FATALE: Il driver ha fallito l'inizializzazione.");
-                                    } else {
-                                        print_term("Sintassi: insmod /system/drivers/nome.drv");
-                                    }
-                                }
-
-                                //AGGIUNGI QUI SOPRA I NUOVI COMANDI SE SERVE =!=!=!=!=!=!=!=!=!=!=!=!=!=!=!=!=!=!=!=
-                                else if (term_len > 0) {
-                                    print_term("Errore: Comando non trovato.");
-                                }
-                                
-                                term_len = 0; 
-                                term_cursor = 0; // AGGIUNTO IL RESET CURSORE
-                            }
-                            else if (ascii >= 32 && ascii <= 126 && term_len < 254) { // MODIFICATA QUESTA CONDIZIONE
-                                // Spostiamo a destra tutte le lettere successive
-                                for (int k = term_len; k >= term_cursor; k--) {
-                                    term_buffer[k + 1] = term_buffer[k];
-                                }
-                                term_buffer[term_cursor] = ascii; // Inseriamo la lettera
-                                term_cursor++;
-                                term_len++;
-                            }
-                            
-                            blink_counter = 0;
-                            render_desktop(mouse_x, mouse_y, is_clicking);
-                        }
-                    } 
-                }
+                print_term(m);
+                #undef PD_ADD
+                #undef PD_NUM
             }
         }
-        read_rtc(); 
-        if (rtc_second != last_second) {
-            last_second = rtc_second; // Aggiorniamo la memoria
-            // L'orologio è scattato: Ridisegna
-            refresh_requested = 1;
-            // è passato un secondo! Forziamo un ridisegno per aggiornare l'orologio
-            
+        if (mouse_ring_tail != mouse_ring_head) {
+            uint8_t mb = mouse_ring[mouse_ring_tail];
+            mouse_ring_tail = (uint8_t)(mouse_ring_tail + 1);
+            mouse_seen[mouse_seen_n++ % 16] = mb;
+            int dx, dy, mbuttons;
+            if (mouse_packet_add(mb, &dx, &dy, &mbuttons)) {
+                mouse_last_dx = dx; mouse_last_dy = dy; mouse_last_b = mbuttons; mouse_packets++;
+                if (display_owner_pid > 0) input_push(INPUT_MOUSE, dx, dy, mbuttons, 0, 0);
+            }
+        }
+        uint8_t st = inb(0x64);
+        // A status of 0xFF is no PS/2 controller at all: nothing answers on
+        // the port (a UTM machine with USB input on, 07-12-2026). Read as a
+        // status it says "a mouse byte is waiting" for ever, and the data
+        // port gives FF FF FF: a move of -255 with all three buttons down
+        // over and over, so the cursor sat in a corner and could not be
+        // seen. No real controller has every bit on (parity and timeout
+        // errors together): it means nothing is there to read.
+        if (st == 0xFF) {
+            static int said = 0;
+            if (!said) { said = 1; print_term("PS/2: no keyboard and mouse controller (its status reads 0xFF): USB input is not supported yet"); }
+            st = 0;
+        }
+        // A mouse byte waiting with no IRQ12 to take it (an interrupt lost
+        // on the way). The controller holds one byte at a time: nobody would
+        // ever read it, and keyboard and mouse would both stop for good. After
+        // 5 ticks the main loop takes it itself, with interrupts off so the
+        // handler cannot take it at the same time. dmesg says so.
+        // 06-12-2026: while it waits it gives the CPU away (kernel_rest)
+        // instead of spinning with the kernel's lock held: in a UTM machine
+        // IRQ12 never came and the mouse sent bytes all the time, so the
+        // main loop spun almost always and the desktop, needing the kernel
+        // for every file it read, stayed at "Preparing the desktop...". And
+        // once 20 bytes have had no interrupt, IRQ12 is taken as missing: the
+        // main loop reads the mouse at once (polling), or it would move a
+        // byte every 5 ticks. Polling is harmless if the interrupt does come:
+        // whoever is first takes the byte, the other finds none.
+        {
+            static uint32_t aux_since = 0, aux_rescued = 0, aux_last = 0xFFFFFFFF;
+            static int aux_polling = 0;
+            if ((st & 0x21) == 0x21) {
+                if (!aux_since) aux_since = system_ticks | 1;
+                // Polling takes one byte a tick at most (100 a second, a
+                // smooth mouse) and rests in between: a mouse that never
+                // stops sending kept the first processor busy for ever, and
+                // where both processors are emulated in turns (UTM) the
+                // other one, with the desktop on it, got almost no time
+                if (aux_polling && aux_last == system_ticks) { kernel_rest(); continue; }
+                if (aux_polling || system_ticks - aux_since > 5) {
+                    uint32_t fl;
+                    asm volatile("pushf; pop %0; cli" : "=r"(fl));
+                    if ((inb(0x64) & 0x21) == 0x21) {
+                        uint8_t b = inb(0x60);
+                        uint8_t next = (uint8_t)(mouse_ring_head + 1);
+                        if (next != mouse_ring_tail) { mouse_ring[mouse_ring_head] = b; mouse_ring_head = next; }
+                        aux_rescued++;
+                        aux_last = system_ticks;
+                        mouse_polled++;
+                        if (aux_rescued == 1)
+                            print_term("PS/2: a mouse byte had no interrupt, taken by the main loop");
+                        if (aux_rescued == 20 && !aux_polling) {
+                            aux_polling = 1;
+                            print_term("PS/2: the mouse's interrupt (IRQ 12) does not come: the main loop reads the mouse itself");
+                        }
+                    }
+                    asm volatile("push %0; popf" : : "r"(fl));
+                    aux_since = 0;
+                } else {
+                    kernel_rest();                // wait for IRQ12 without holding the CPU
+                    continue;
+                }
+            } else aux_since = 0;
+        }
+        if (!(st & 0x01) && mouse_ring_tail == mouse_ring_head) {
+            kernel_rest();                       // nothing to deliver: give the CPU away
+            continue;
+        }
+        if ((st & 0x01) && !(st & 0x20)) {       // byte della tastiera
+            uint8_t sc = inb(0x60);
+            // The layout turns the key into a character (keymap.c); every
+            // byte goes through it, so Shift and AltGr are always known
+            unsigned char ch = keymap_translate(sc);
+            if (display_owner_pid > 0) input_push(INPUT_KEY, 0, 0, 0, sc, ch);
         }
     }
 } 

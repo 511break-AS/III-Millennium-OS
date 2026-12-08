@@ -1,0 +1,18 @@
+{
+  "theme_name": "Sea",
+  "desktop_bg": "FFD1E6F7",
+  "primary_color": "FF6BB3EE",
+  "secondary_color": "FF1C6DD0",
+  "taskbar_bg": "FFC4C4C4",
+  "taskbar_btn_active": "FF999999",
+  "taskbar_btn_idle": "FFD4D4D4",
+  "window_bg": "FFE2E2E2",
+  "window_close_btn": "FFFC5753",
+  "window_ctrl_btn": "FF7DB6E8",
+  "titlebar_base": "FFF8F8F8",
+  "titlebar_lines": "FFE5E5E6",
+  "menu_hover_bg": "FF5B99E5",
+  "menu_hover_lines": "FF8EBAF2",
+  "tooltip_bg": "FFF8F8F8",
+  "scrollbar_track": "FFF0F0F0"
+}

@@ -20,7 +20,7 @@
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -c antem_libc/stdlib.c -o stdlib.o
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -c antem_libc/string.c -o string.o
 // i686-elf-gcc -m32 -ffreestanding -fno-pie -fno-pic -nostdlib -O0 -I./antem_libc -c player.c -o player.o
-// i686-elf-ld -T app_linker.ld player.o stdio.o stdlib.o string.o -o player.bin
+// i686-elf-ld -T app_linker.ld player.o stdio.o stdlib.o string.o gui_surface.o gfx_app.o -o player.bin
 // cat header_gui.bin player.bin > player.edxi
 // e2cp player.edxi disk.img:/apps/player.edxi
 
@@ -50,7 +50,7 @@ void cmd_stop() {
 }
 
 void cmd_about() {
-    if (about_win == -1) about_win = gui_spawn_window("Informazioni", 260, 130);
+    if (about_win == -1) about_win = gui_spawn_window("About", 260, 130);
 }
 
 // ==========================================
@@ -101,7 +101,7 @@ void main() {
         // =======================================================
         gui_clear();
 
-        gui_text_bold(ANCHOR_TL, 14, 12, "Lettore Audio AC'97", 0xFF000080);           // 0
+        gui_text_bold(ANCHOR_TL, 14, 12, "AC'97 Audio Player", 0xFF000080);           // 0
         gui_text_bold(ANCHOR_TL, 14, 50, "File", 0xFF000000);                          // 1
         gui_textbox(ANCHOR_TR, 20, 46, campo_w, 24, 0xFFFFFFFF, 60, audio_path);       // 2
 
@@ -118,8 +118,8 @@ void main() {
         if (about_win != -1) {
             gui_set_context(about_win);
             gui_clear();
-            gui_text_bold(ANCHOR_TC, 0, 24, "Ante-M Media Player v1.0", 0xFF000080);
-            gui_text_bold(ANCHOR_TC, 0, 48, "Di Alberto Sanfelice", 0xFF000000);
+            gui_text_bold(ANCHOR_TC, 0, 24, "Third-Millennium Media Player v1.0", 0xFF000080);
+            gui_text_bold(ANCHOR_TC, 0, 48, "By Alberto Sanfelice", 0xFF000000);
         }
 
         gui_yield();
