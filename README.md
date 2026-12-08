@@ -8,7 +8,7 @@
 
 🌐 **Official website:** [thornmind.it/os](https://thornmind.it/os)
 
-<img width="240" height="240" alt="logo-third-millennium" src="https://github.com/user-attachments/assets/b093043b-d2cb-44cb-be4c-c2f3fd91b3f9" />
+<img width="4096" height="4096" alt="third-millennium-logo-4096" src="https://github.com/user-attachments/assets/a51cd917-6086-47da-a49b-6240e7efedd6" />
 
 
 **Third-Millennium OS** is an experimental 32-bit (x86) operating system written entirely from scratch (bare-metal) in C and Assembly.
@@ -18,7 +18,8 @@ It was born as a technical exploration of how classic operating systems work (pr
 It boots in QEMU and UTM and on real PCs from a USB stick, and it can install itself on a hard disk. Everything above the bootloader is its own: kernel, drivers, file system, graphics, the C library and SDK (`antem_libc`) for user-space apps in the proprietary `.edxi` format. The only third-party pieces are GRUB, to boot, and a fork of the Tiny C Compiler.
 
 
-<img width="960" height="721" alt="Third-Millennium_OS" src="https://github.com/user-attachments/assets/68586858-cfe3-4454-be6c-6a1119d12130" />
+<img width="2048" height="2048" alt="icona-grafica" src="https://github.com/user-attachments/assets/9a5b3830-614f-4e73-bb09-02f82aeb9d42" />
+
 
 
 ---
