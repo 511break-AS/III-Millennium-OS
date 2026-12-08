@@ -1,4 +1,3 @@
-<img width="1023" height="770" alt="Screenshot 2026-12-08 alle 01 27 46" src="https://github.com/user-attachments/assets/bce29126-bcd6-4c71-8f61-10c304fc6bd4" />
 # 💿 Third-Millennium OS (III-Millennium) x86
 
 ## V 0.1 Alpha
