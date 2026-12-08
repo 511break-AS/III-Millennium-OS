@@ -18,7 +18,7 @@ It was born as a technical exploration of how classic operating systems work (pr
 It boots in QEMU and UTM and on real PCs from a USB stick, and it can install itself on a hard disk. Everything above the bootloader is its own: kernel, drivers, file system, graphics, the C library and SDK (`antem_libc`) for user-space apps in the proprietary `.edxi` format. The only third-party pieces are GRUB, to boot, and a fork of the Tiny C Compiler.
 
 
-<img width="1000" height="1000" alt="icona-grafica" src="https://github.com/user-attachments/assets/9a5b3830-614f-4e73-bb09-02f82aeb9d42" />
+<img width="500" height="500" alt="icona-grafica" src="https://github.com/user-attachments/assets/9a5b3830-614f-4e73-bb09-02f82aeb9d42" />
 
 
 ---
