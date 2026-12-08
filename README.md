@@ -18,8 +18,7 @@ It was born as a technical exploration of how classic operating systems work (pr
 It boots in QEMU and UTM and on real PCs from a USB stick, and it can install itself on a hard disk. Everything above the bootloader is its own: kernel, drivers, file system, graphics, the C library and SDK (`antem_libc`) for user-space apps in the proprietary `.edxi` format. The only third-party pieces are GRUB, to boot, and a fork of the Tiny C Compiler.
 
 
-<img width="1400" height="1400" alt="icona-grafica" src="https://github.com/user-attachments/assets/9a5b3830-614f-4e73-bb09-02f82aeb9d42" />
-
+<img width="1000" height="1000" alt="icona-grafica" src="https://github.com/user-attachments/assets/9a5b3830-614f-4e73-bb09-02f82aeb9d42" />
 
 
 ---
@@ -59,6 +58,11 @@ The desktop is a user-space app (`de.edxi`) that composes the windows the apps d
 * The **Main menu**: Applications and System tabs, a grid of glossy icons with names on paper slips, live search, and **pages that slide** with two glass arrows.
 * **Wallpapers** (JPEG and SVG, including the author's photographs), chosen in Settings.
 * **Graphics engine:** a proportional font covering all of Latin-9 (accented letters, €), an **SVG renderer** (paths, gradients, clipping, masks, filters, transforms) used for every icon, and a **JPEG decoder**.
+
+
+<img width="1023" height="770" alt="Screenshot 2026-12-08 alle 01 29 19" src="https://github.com/user-attachments/assets/b55d232c-a0a6-40c7-a378-e58f2aa7c9b9" />
+
+
 
 ---
 
