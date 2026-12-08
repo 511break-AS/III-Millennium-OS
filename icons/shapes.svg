@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 120">
+  <rect width="200" height="120" fill="#fdfdfd"/>
+  <polyline points="10,30 40,10 70,30" fill="none" stroke="#c0392b" stroke-width="8" stroke-linejoin="miter" stroke-linecap="butt"/>
+  <polyline points="80,30 110,10 140,30" fill="none" stroke="#27ae60" stroke-width="8" stroke-linejoin="round" stroke-linecap="round"/>
+  <polyline points="150,30 170,10 190,30" fill="none" stroke="#2980b9" stroke-width="8" stroke-linejoin="bevel" stroke-linecap="square"/>
+  <ellipse cx="40" cy="80" rx="30" ry="18" fill="#f39c12" opacity="0.7"/>
+  <ellipse cx="60" cy="80" rx="30" ry="18" fill="#8e44ad" fill-opacity="0.5" stroke="#000" stroke-width="1"/>
+  <polygon points="120,60 135,100 100,75 140,75 105,100" fill="#e74c3c" fill-rule="evenodd"/>
+  <polygon points="160,60 175,100 140,75 180,75 145,100" transform="translate(10 0)" fill="#16a085" fill-rule="nonzero"/>
+  <path d="M10 110 C 40 90, 60 130, 90 110 S 140 90, 190 110" fill="none" stroke="rgb(52,73,94)" stroke-width="3"/>
+  <g transform="translate(100 50) rotate(30) scale(0.6)"><rect x="-10" y="-10" width="20" height="20" fill="teal"/></g>
+</svg>

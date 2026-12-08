@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="back" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7fb4ef"/>
+      <stop offset="1" stop-color="#2c6cc4"/>
+    </linearGradient>
+    <linearGradient id="front" xlink:href="#frontStops" x1="0%" y1="0%" x2="0%" y2="100%"/>
+    <linearGradient id="frontStops">
+      <stop offset="0%" style="stop-color:#cfe5ff"/>
+      <stop offset="45%" style="stop-color:#8ec0f5"/>
+      <stop offset="100%" style="stop-color:#4a8ede"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.8"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path d="M10 28 q0-8 8-8 h30 l8 10 h54 q8 0 8 8 v68 q0 8-8 8 H18 q-8 0-8-8 z" fill="url(#back)" stroke="#1d4f99" stroke-width="2"/>
+  <rect x="8" y="44" width="112" height="70" rx="9" fill="url(#front)" stroke="#2a62b3" stroke-width="2"/>
+  <rect x="14" y="48" width="100" height="26" rx="6" fill="url(#shine)"/>
+  <circle cx="98" cy="96" r="10" fill="#ffd34d" stroke="#b8860b" stroke-width="2"/>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="wood" cx="40%" cy="35%" r="75%">
+      <stop offset="0" stop-color="#fbe3b8"/>
+      <stop offset="1" stop-color="#c98d45"/>
+    </radialGradient>
+    <radialGradient id="dot" cx="35%" cy="30%" r="70%">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.8"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill-rule="evenodd" fill="url(#wood)" stroke="#8a5a22" stroke-width="2"
+        d="M64 12 C100 12 120 34 120 60 C120 80 106 84 94 80 C82 76 76 84 80 94 C86 110 76 118 62 118 C30 118 8 94 8 64 C8 34 32 12 64 12 Z M44 92 a9 9 0 1 0 0.01 0 Z"/>
+  <circle cx="36" cy="52" r="10" fill="#e23b3b" stroke="#8f1d1d" stroke-width="1.5"/>
+  <circle cx="58" cy="34" r="10" fill="#f2c218" stroke="#9a7b07" stroke-width="1.5"/>
+  <circle cx="86" cy="36" r="10" fill="#33a852" stroke="#1d6b31" stroke-width="1.5"/>
+  <circle cx="100" cy="58" r="9" fill="#2f7fe0" stroke="#1d4f99" stroke-width="1.5"/>
+  <circle cx="36" cy="52" r="10" fill="url(#dot)"/>
+  <circle cx="58" cy="34" r="10" fill="url(#dot)"/>
+  <circle cx="86" cy="36" r="10" fill="url(#dot)"/>
+  <circle cx="100" cy="58" r="9" fill="url(#dot)"/>
+</svg>

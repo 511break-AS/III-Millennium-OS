@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef1f4"/>
+      <stop offset="1" stop-color="#a4acb6"/>
+    </linearGradient>
+    <linearGradient id="key" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d5dae0"/>
+    </linearGradient>
+    <style>.k { fill: url(#key); stroke: #7b8490; stroke-width: 1 }</style>
+  </defs>
+  <rect x="4" y="34" width="120" height="62" rx="9" fill="url(#body)" stroke="#4b5563" stroke-width="2"/>
+  <g>
+    <rect class="k" x="12" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="26" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="40" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="54" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="68" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="82" y="42" width="11" height="10" rx="2"/>
+    <rect class="k" x="96" y="42" width="20" height="10" rx="2"/>
+    <rect class="k" x="12" y="56" width="16" height="10" rx="2"/>
+    <rect class="k" x="31" y="56" width="11" height="10" rx="2"/>
+    <rect class="k" x="45" y="56" width="11" height="10" rx="2"/>
+    <rect class="k" x="59" y="56" width="11" height="10" rx="2"/>
+    <rect class="k" x="73" y="56" width="11" height="10" rx="2"/>
+    <rect class="k" x="87" y="56" width="11" height="10" rx="2"/>
+    <rect class="k" x="101" y="56" width="15" height="10" rx="2"/>
+    <rect class="k" x="12" y="70" width="20" height="10" rx="2"/>
+    <rect class="k" x="35" y="70" width="11" height="10" rx="2"/>
+    <rect class="k" x="49" y="70" width="11" height="10" rx="2"/>
+    <rect class="k" x="63" y="70" width="11" height="10" rx="2"/>
+    <rect class="k" x="77" y="70" width="11" height="10" rx="2"/>
+    <rect class="k" x="91" y="70" width="25" height="10" rx="2"/>
+    <rect class="k" x="30" y="83" width="68" height="8" rx="2"/>
+  </g>
+</svg>

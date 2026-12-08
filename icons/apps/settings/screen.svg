@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f4f6f8"/>
+      <stop offset="1" stop-color="#9aa3ad"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#9fd0ff"/>
+      <stop offset="0.55" stop-color="#3b82d9"/>
+      <stop offset="1" stop-color="#1d4f99"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="foot" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c9ced4"/>
+      <stop offset="1" stop-color="#6b737c"/>
+    </linearGradient>
+  </defs>
+  <path d="M52 92 h24 l6 18 h-36 z" fill="url(#foot)" stroke="#4b5563" stroke-width="2"/>
+  <rect x="34" y="108" width="60" height="8" rx="4" fill="url(#foot)" stroke="#4b5563" stroke-width="2"/>
+  <rect x="8" y="14" width="112" height="80" rx="9" fill="url(#case)" stroke="#4b5563" stroke-width="2"/>
+  <rect x="16" y="21" width="96" height="64" rx="4" fill="url(#glass)" stroke="#1d3f73" stroke-width="1.5"/>
+  <path d="M18 23 h92 v24 q-46 8 -92 0 z" fill="url(#shine)"/>
+</svg>

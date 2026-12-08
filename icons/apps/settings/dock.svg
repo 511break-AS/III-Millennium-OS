@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- Settings > Dock: the marble shelf with three icons of growing size -->
+  <defs>
+    <linearGradient id="top" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e4e8ee"/>
+      <stop offset="1" stop-color="#fbfaf7"/>
+    </linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.25" stop-color="#e9e9e6"/>
+      <stop offset="1" stop-color="#b9bec6"/>
+    </linearGradient>
+    <radialGradient id="shadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#0a1235" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#0a1235" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8cc4ff"/>
+      <stop offset="1" stop-color="#1c6dd0"/>
+    </linearGradient>
+    <linearGradient id="red" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff9b93"/>
+      <stop offset="1" stop-color="#c8312a"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9ee39f"/>
+      <stop offset="1" stop-color="#2f8f3c"/>
+    </linearGradient>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- its shadow on the wall -->
+  <ellipse cx="64" cy="108" rx="58" ry="7" fill="url(#shadow)"/>
+  <!-- the top, in perspective, with a grey-blue vein -->
+  <path d="M14 82 L114 82 L124 98 L4 98 Z" fill="url(#top)" stroke="#9aa8bc" stroke-width="1"/>
+  <path d="M20 95 C38 88 52 93 66 86 C78 80 92 90 112 84" fill="none" stroke="#7d8fa8" stroke-width="1.2" stroke-opacity="0.8"/>
+  <path d="M30 84 C42 90 48 85 56 97" fill="none" stroke="#a9b6c8" stroke-width="0.8"/>
+  <!-- the front face -->
+  <rect x="4" y="98" width="120" height="9" rx="1.5" fill="url(#face)" stroke="#6e7684" stroke-width="1"/>
+  <path d="M30 98 C36 102 42 101 48 107" fill="none" stroke="#8a9ab0" stroke-width="0.8"/>
+  <!-- three icons standing on it: small, medium, large -->
+  <ellipse cx="30" cy="91" rx="11" ry="2.5" fill="#203040" fill-opacity="0.25"/>
+  <rect x="21" y="70" width="18" height="20" rx="5" fill="url(#green)" stroke="#1d5f28" stroke-width="1.2"/>
+  <rect x="23" y="71" width="14" height="8" rx="4" fill="url(#gloss)"/>
+  <ellipse cx="60" cy="92" rx="15" ry="3" fill="#203040" fill-opacity="0.25"/>
+  <rect x="47" y="58" width="26" height="33" rx="7" fill="url(#red)" stroke="#8f1d1d" stroke-width="1.4"/>
+  <rect x="50" y="60" width="20" height="12" rx="6" fill="url(#gloss)"/>
+  <ellipse cx="96" cy="93" rx="19" ry="3.5" fill="#203040" fill-opacity="0.25"/>
+  <rect x="79" y="40" width="34" height="52" rx="9" fill="url(#blue)" stroke="#1d4f99" stroke-width="1.6"/>
+  <rect x="83" y="43" width="26" height="18" rx="8" fill="url(#gloss)"/>
+</svg>
