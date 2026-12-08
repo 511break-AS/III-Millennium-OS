@@ -19,7 +19,8 @@
 /* Costanti Multiboot */
 .set ALIGN,    1<<0             /* Allinea i moduli caricati ai confini di pagina */
 .set MEMINFO,  1<<1             /* Fornisci la mappa della memoria */
-.set FLAGS,    ALIGN | MEMINFO
+.set VIDEO,    1<<2             /* Chiedi al caricatore una modalita' grafica */
+.set FLAGS,    ALIGN | MEMINFO | VIDEO
 .set MAGIC,    0x1BADB002       /* Il numero magico che identifica il kernel */
 .set CHECKSUM, -(MAGIC + FLAGS) /* Verifica di integrità */
 
@@ -29,6 +30,17 @@
 .long MAGIC
 .long FLAGS
 .long CHECKSUM
+/* Gli indirizzi di caricamento: servirebbero solo con il bit 16 (il kernel
+   e' un ELF, e il caricatore li legge da li'), ma i campi del video vengono
+   dopo, quindi ci devono essere */
+.long 0, 0, 0, 0, 0
+/* Il video che chiediamo: grafica lineare (0), 1024 x 768 a 32 bit. E' una
+   preferenza: GRUB puo' darne un'altra (grub.cfg chiede prima 1024 x 600,
+   lo schermo dell'Eee PC), e il kernel usa quella che riceve. */
+.long 0
+.long 1024
+.long 768
+.long 32
 
 /* Prepariamo lo Stack (16 Kilobyte) */
 .section .bss
@@ -45,7 +57,11 @@ _start:
     /* Impostiamo il puntatore dello stack */
     mov $stack_top, %esp
 
-    /* Chiamiamo la nostra funzione in C */
+    /* Chiamiamo la nostra funzione in C, passandole cio' che ha lasciato il
+       caricatore multiboot: eax = numero magico, ebx = indirizzo delle
+       informazioni (memoria, riga di comando...). In C: kernel_main(magic, mbi) */
+    push %ebx
+    push %eax
     call kernel_main
 
     /* Se il kernel in C finisce, blocchiamo la CPU per sicurezza */

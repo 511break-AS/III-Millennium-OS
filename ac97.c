@@ -205,7 +205,7 @@ int _start(kernel_api_t* api, void* my_base_address) {
     //    a runtime, e mai in un inizializzatore statico.
     api->register_audio((void*)ac97_play_file);
 
-    api->print_term("AC97: Servizio Audio installato e pronto.");
+    api->print_term("AC97: audio service installed and ready.");
 
     return 1; // Restiamo in memoria per sempre!
 }

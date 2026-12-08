@@ -23,16 +23,16 @@ void main() {
     clear();
     
     print("========================================");
-    print("        CALCOLATRICE DI ANTE-M OS       ");
+    print("   THIRD-MILLENNIUM OS CALCULATOR   ");
     print("========================================");
     
     char buf1[32];
     char buf2[32];
     
-    print("Inserisci il primo numero intero:");
+    print("Enter the first integer:");
     read_string(buf1, 32); // La nostra nuova funzione bloccante!
     
-    print("Inserisci il secondo numero intero:");
+    print("Enter the second integer:");
     read_string(buf2, 32); 
     
     // Convertiamo le stringhe in numeri (grazie al nuovo atoi!)
@@ -43,7 +43,7 @@ void main() {
     print("----------------------------------------");
     
     // Sfruttiamo la magia della tua printf per iniettare il numero nel testo!
-    printf("IL RISULTATO DELLA SOMMA E': %d", sum);
+    printf("THE SUM IS: %d\n", sum);
     
     print("========================================");
 }
