@@ -1,0 +1,23 @@
+NAME
+    rm - delete files
+
+SYNOPSIS
+    rm [-r] FILE...
+
+DESCRIPTION
+    Deletes each FILE. There is no wastebasket: what is deleted is gone.
+    A symbolic link is deleted itself, never what it points at; a file
+    with other names (hard links, see ln) stays under those names.
+
+OPTIONS
+    -r    also folders, with everything inside them
+
+EXIT STATUS
+    0, or 1 if a file does not exist or cannot be deleted.
+
+EXAMPLES
+    rm old.txt
+    rm -r /work
+
+SEE ALSO
+    rmdir, mv, ln

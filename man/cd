@@ -1,0 +1,20 @@
+NAME
+    cd - change the current folder (built into the shell)
+
+SYNOPSIS
+    cd [FOLDER]
+
+DESCRIPTION
+    FOLDER becomes the current one: relative paths start from it, and
+    programs started from now on inherit it. Without FOLDER, "/". ".."
+    is the folder above. The prompt shows the current folder.
+
+EXIT STATUS
+    0, or 1 if FOLDER does not exist.
+
+EXAMPLES
+    cd /system/themes
+    cd ..
+
+SEE ALSO
+    pwd, ls, shell

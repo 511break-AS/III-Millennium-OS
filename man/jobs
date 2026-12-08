@@ -1,0 +1,13 @@
+NAME
+    jobs - list the background and stopped jobs (built into the shell)
+
+SYNOPSIS
+    jobs
+
+DESCRIPTION
+    Each command line started with "&" or stopped with Ctrl+Z that has
+    not ended yet: its job number, Running or Stopped, and the command.
+    Ended jobs are reported before the next prompt ("[1] Done").
+
+SEE ALSO
+    fg, bg, kill, shell

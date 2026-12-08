@@ -1,0 +1,16 @@
+NAME
+    fg - bring a job back to the foreground (built into the shell)
+
+SYNOPSIS
+    fg [%N]
+
+DESCRIPTION
+    Continues job N (see jobs; without N the newest) in the foreground:
+    the shell waits for it, and Ctrl+C and Ctrl+Z reach it again. A
+    stopped job gets SIGCONT.
+
+EXIT STATUS
+    The job's exit code; 1 if there is no such job.
+
+SEE ALSO
+    bg, jobs, signals

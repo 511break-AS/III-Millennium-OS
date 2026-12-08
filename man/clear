@@ -1,0 +1,12 @@
+NAME
+    clear - clear the terminal
+
+SYNOPSIS
+    clear
+
+DESCRIPTION
+    Empties the terminal's window, as the ANSI sequence ESC [ 2 J does.
+    The lines that were there are gone (Page Up cannot bring them back).
+
+SEE ALSO
+    terminal

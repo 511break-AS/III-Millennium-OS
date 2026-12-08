@@ -1,0 +1,13 @@
+NAME
+    http - test request to the computer running QEMU
+
+SYNOPSIS
+    http
+
+DESCRIPTION
+    Connects to 10.0.2.2, port 11434 (Ollama, which the robot uses),
+    sends "GET /" and shows the answer: a test of the network stack and
+    of the robot's server. The kernel runs it.
+
+SEE ALSO
+    net, ping, arping

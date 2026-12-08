@@ -1,0 +1,16 @@
+NAME
+    bg - let a stopped job go on in the background (built into the shell)
+
+SYNOPSIS
+    bg [%N]
+
+DESCRIPTION
+    Continues the stopped job N (see jobs; without N the newest) in the
+    background, as if it had been started with "&": it gets SIGCONT and
+    the prompt comes back at once.
+
+EXIT STATUS
+    0, or 1 if there is no such job.
+
+SEE ALSO
+    fg, jobs, signals

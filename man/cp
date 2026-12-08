@@ -1,0 +1,20 @@
+NAME
+    cp - copy a file
+
+SYNOPSIS
+    cp SOURCE DEST
+
+DESCRIPTION
+    Copies the file SOURCE to DEST. If DEST is a folder, the copy goes
+    inside it with the same name. An existing DEST file is written over.
+    Folders cannot be copied yet.
+
+EXIT STATUS
+    0 if copied, 1 if not, 2 if not written as above.
+
+EXAMPLES
+    cp /logo.bmp /persist        into a folder, same name
+    cp note.txt note.bak         a second copy
+
+SEE ALSO
+    mv, rm

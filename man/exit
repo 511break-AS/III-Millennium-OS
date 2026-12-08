@@ -1,0 +1,13 @@
+NAME
+    exit - close the shell (built into the shell)
+
+SYNOPSIS
+    exit [CODE]
+
+DESCRIPTION
+    Ends the shell with exit code CODE (0 without one). In a terminal
+    window the window closes too, and with it every program started from
+    it (see signals). In the console a new shell starts.
+
+SEE ALSO
+    shell, terminal

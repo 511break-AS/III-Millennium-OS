@@ -1,0 +1,16 @@
+NAME
+    arping - ask the gateway for its hardware address
+
+SYNOPSIS
+    arping
+
+DESCRIPTION
+    Sends an ARP request for the gateway (10.0.2.2, the computer running
+    QEMU) and shows the MAC address that answers. Useful to check that
+    the network card and its driver work. The kernel runs it.
+
+EXIT STATUS
+    0 if the kernel ran it, 1 if not.
+
+SEE ALSO
+    net, ping, http

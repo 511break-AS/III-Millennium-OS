@@ -1,0 +1,52 @@
+NAME
+    tcc - the Tiny C Compiler: C files into programs of the system
+
+SYNOPSIS
+    tcc [-gui] [-o PROGRAM.edxi] [OPTIONS] FILE.c ...
+    tcc -c [OPTIONS] FILE.c          (an object file)
+    tcc -E [OPTIONS] FILE.c          (the preprocessed text)
+
+DESCRIPTION
+    Compiles the C files and links them with the system's library into
+    one program, FILE.edxi in the current folder (the first file's name),
+    ready to run: ./FILE.edxi, or from the File Manager. The app ID3
+    (Main menu) edits, compiles and runs programs with it.
+
+    Programs use the system's library as the system's own apps do:
+    #include <stdio.h> (or "antem_libc/stdio.h"), print, printf, the
+    files, the windows (gui_*). main may be int main(int argc,
+    char **argv): its value is the exit code.
+
+    The headers are in /system/include, tcc's own (stdarg.h, stddef.h,
+    float.h, stdbool.h) and its libraries in /system/lib/tcc.
+
+    tcc is Fabrice Bellard's compiler (version 0.9.27), with a small C
+    library of its own to run on this system.
+
+OPTIONS
+    -gui           an app with a window (without it, a terminal program,
+                   which the desktop opens inside a terminal)
+    -o FILE        the program's name
+    -c, -E         an object file (.o), or the preprocessed text
+    -I DIR         one more folder for the headers
+    -D NAME[=VAL]  defines a macro (-U NAME removes it)
+    -Wall, -w      more warnings, or none
+    -g             debugging information
+
+EXIT STATUS
+    0 if the program was made, 1 if not (the errors are written with
+    the file's name and line).
+
+EXAMPLES
+    tcc hello.c                      makes hello.edxi
+    ./hello.edxi one two             runs it
+    tcc -gui -o /apps/calc.edxi calculator.c
+                                     an app with a window, in /apps (so
+                                     the Main menu lists it)
+
+THE LIBRARY
+    Its sources are in /system/src/libc: ./build.sh there rebuilds
+    libantem.a with tcc; copy it to /system/lib/tcc/ to use it.
+
+SEE ALSO
+    shell, man

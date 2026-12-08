@@ -1,0 +1,32 @@
+NAME
+    kill - send a signal to processes
+
+SYNOPSIS
+    kill [-SIGNAL] PID...
+    kill -l
+
+DESCRIPTION
+    Sends SIGNAL to each process PID (see ps). A negative PID is a whole
+    process group. Without SIGNAL it sends TERM: a polite request to end,
+    which a program may catch to save its work first.
+
+OPTIONS
+    -SIGNAL   a name (TERM, SIGTERM) or a number (15). The useful ones:
+              -TERM   please end (the default)
+              -INT    as Ctrl+C
+              -HUP    as closing the terminal
+              -KILL   end at once, cannot be caught (also -9)
+              -STOP   stop, cannot be caught
+              -CONT   continue a stopped process
+    -l        list every signal with its number
+
+EXIT STATUS
+    0 if every signal was sent, 1 if a process does not exist.
+
+EXAMPLES
+    kill 7               ask process 7 to end
+    kill -9 7            end it now
+    kill -STOP 7         freeze it; kill -CONT 7 continues it
+
+SEE ALSO
+    ps, jobs, signals

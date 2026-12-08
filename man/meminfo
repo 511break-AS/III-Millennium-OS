@@ -1,0 +1,12 @@
+NAME
+    meminfo - how the memory is used
+
+SYNOPSIS
+    meminfo
+
+DESCRIPTION
+    The kernel's heap (used and free, in KB) and the RAM of the apps
+    (used and free, in MB: 4 KB pages handed to processes).
+
+SEE ALSO
+    ps, fsinfo

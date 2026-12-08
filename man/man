@@ -1,0 +1,29 @@
+NAME
+    man - the manual of the commands
+
+SYNOPSIS
+    man NAME
+    man
+    man -k WORD
+
+DESCRIPTION
+    Shows the manual page of the command or topic NAME: what it does,
+    how to write it (SYNOPSIS: [ ] means optional, ... means one or
+    more), its options, its exit status and examples. Without NAME it
+    lists every page with one line about it. Pages are plain text files
+    in /system/man: anyone can read or add one.
+
+OPTIONS
+    -k WORD   the pages whose name or summary contains WORD
+
+TOPICS
+    shell      lines, pipes, redirections, jobs
+    terminal   keys and colours
+    signals    what Ctrl+C, Ctrl+Z, kill and closing a terminal do
+
+EXAMPLES
+    man kill
+    man -k file
+
+SEE ALSO
+    help

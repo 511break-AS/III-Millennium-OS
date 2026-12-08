@@ -1,0 +1,17 @@
+NAME
+    dmesg - show the kernel's messages
+
+SYNOPSIS
+    dmesg
+
+DESCRIPTION
+    The kernel's log, oldest first: what it found at boot (memory, screen,
+    disks, ACPI, the computer and its settings file), what the drivers
+    said, and the apps it closed because of an error. It keeps the last
+    200 lines.
+
+EXAMPLES
+    dmesg | grep ACPI            only the ACPI lines
+
+SEE ALSO
+    grep

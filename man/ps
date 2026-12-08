@@ -1,0 +1,17 @@
+NAME
+    ps - list the processes
+
+SYNOPSIS
+    ps
+
+DESCRIPTION
+    Every process: its PID, the PID of the one that started it (PPID, 0
+    for none), its STATE, the processor time it used (TIME, in seconds)
+    and its NAME. top shows the time as it goes.
+    STATE  ready     running, or waiting for its turn
+           waiting   asleep: for a key, a message, a pipe, a child
+           stopped   stopped by Ctrl+Z or kill -STOP (see fg, bg)
+           done      ended, its parent has not collected it yet
+
+SEE ALSO
+    kill, jobs, top, meminfo

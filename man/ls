@@ -1,0 +1,23 @@
+NAME
+    ls - list the contents of folders
+
+SYNOPSIS
+    ls [FOLDER...]
+
+DESCRIPTION
+    The names inside each FOLDER (without one, the current folder), in
+    alphabetical order, one per line. On the terminal folders show in
+    bright blue with a "/" after them; into a file or a pipe the names
+    go plain, so other programs can read them. A symbolic link shows on
+    the terminal in bright cyan with "-> TARGET" after it. With more
+    than one FOLDER each list starts with its name.
+
+EXIT STATUS
+    0, or 1 if a folder does not exist.
+
+EXAMPLES
+    ls /system
+    ls /apps | grep calc
+
+SEE ALSO
+    cd, pwd, mkdir, ln

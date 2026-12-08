@@ -1,0 +1,23 @@
+NAME
+    terminal - the window the shell runs in
+
+DESCRIPTION
+    The terminal shows what programs write and sends them what you type,
+    one line at a time when Enter is pressed. Closing it closes every
+    program started from it (it sends them SIGHUP, see signals).
+    "terminal PROGRAM" runs a program instead of the shell; the console
+    (terminal --console) is the full-screen one under the desktop.
+
+KEYS
+    Enter              send the line
+    Backspace          delete the last character typed
+    Ctrl+C             end the command in the foreground (SIGINT)
+    Ctrl+Z             stop it (SIGTSTP); fg or bg continue it
+    Page Up, Down      scroll back through the text (300 lines kept)
+
+COLOURS
+    Programs may colour their text with ANSI sequences (ESC [ ... m),
+    and do so only on a terminal, not into files or pipes.
+
+SEE ALSO
+    shell, signals, clear

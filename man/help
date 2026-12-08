@@ -1,0 +1,13 @@
+NAME
+    help - list the commands (built into the shell)
+
+SYNOPSIS
+    help
+
+DESCRIPTION
+    Every command, built into the shell or a program, with one line about
+    it (the summary of its manual page), then the shell's operators and
+    keys. For everything about one of them: man NAME.
+
+SEE ALSO
+    man, shell

@@ -1,0 +1,82 @@
+NAME
+    ai - libai, neural networks for programs: backpropagation and NEAT
+
+SYNOPSIS
+    #include "antem_libc/ai.h"       (in the library: ai.o, libantem.a)
+
+DESCRIPTION
+    libai has two kinds of networks. Numbers are doubles. Every list
+    grows as needed: no fixed limits. Random numbers come from its own
+    generator: ai_seed(n) makes a run repeatable. It also has the maths
+    it needs (math.h is empty): ai_exp, ai_tanh, ai_sqrt, ai_sin,
+    ai_cos, ai_atan2, ai_fabs; ai_rand, ai_rand01, ai_rand_gauss.
+
+    Activations: AI_LINEAR, AI_SIGMOID, AI_TANH, AI_RELU, AI_LEAKY_RELU,
+    AI_NEAT_SIGMOID (the steep sigmoid of NEAT's paper).
+
+FEED-FORWARD NETWORKS
+    Layers of neurons, each joined to every neuron of the next, trained
+    by backpropagation with momentum on mean squared error.
+
+    ai_net_t* ai_net_new(layers, sizes, hidden_act, out_act)
+        sizes[0] inputs ... sizes[layers-1] outputs; random weights
+    const double* ai_net_run(net, inputs)        the outputs
+    double ai_net_train(net, inputs, targets)    one step, the error
+    double ai_net_error(net, inputs, targets, n) error over n examples
+    net->rate (0.5), net->momentum (0.9)
+    ai_net_save(net, path), ai_net_load(path), ai_net_free(net)
+
+NEAT
+    NeuroEvolution of Augmenting Topologies (Stanley, 2002): networks
+    that start small and grow neurons and connections, evolved by the
+    fitness the program gives them. Genomes have node and connection
+    genes with innovation numbers; mutations add a node, add a
+    connection, change weights, enable or disable a connection;
+    crossover lines genes up by innovation; species by compatibility
+    distance, fitness sharing, stagnation, elitism.
+
+    ai_neat_config_t c;
+    ai_neat_defaults(&c, inputs, outputs, population);
+        then change c if wanted (c.output_act, c.recurrent, ...)
+    ai_neat_t* p = ai_neat_new(&c);
+    every generation:
+        for each i: run p->genomes[i] (below), set its ->fitness
+        ai_neat_epoch(p);           the next generation
+    p->generation, p->n_species, p->gen_best, p->best (best ever)
+
+    ai_nnet_t* ai_genome_net(genome)    the genome as a network
+    const double* ai_nnet_run(net, inputs)
+    ai_nnet_reset(net), ai_nnet_free(net)
+    ai_genome_save(g, path), ai_genome_load(path), ai_genome_copy(g)
+
+    Fitness: higher is better, any sign. With c.recurrent = 1 the
+    connections may make loops: a loop reads the value of the last run.
+
+RTNEAT
+    Real-time NEAT (Stanley, Bryant and Miikkulainen, 2005): the same
+    population without generations. Every genome lives at once (in a
+    game, every agent on the field); the program keeps each one's
+    fitness up to date, as points per time, and now and then calls
+
+    int ai_rtneat_replace(p, ready)
+        ready[i] != 0 for the genomes evaluated long enough (NULL: all).
+        The worst of them by fitness shared within its species goes; a
+        parent species is drawn by its members' mean fitness; one child
+        takes the index returned (-1: none was ready), fitness 0.
+    p->births counts them. Every population/4 births the threshold
+    moves towards c.target_species and the species are made again.
+    Judge each genome for some time before it may go (Stanley: about
+    half the population too young at any moment).
+
+FILES
+    Networks and genomes are saved as text ("AINET 1", "AINEAT 1").
+
+EXAMPLES
+    Tanks (/apps/tanks.edxi): two tanks learn to fight with NEAT.
+    TanksRT (/apps/TanksRT.edxi): two teams of eight evolve with rtNEAT
+    while they fight.
+    Meadow (/apps/Meadow.edxi): grass, grazers and hunters; each kind
+    evolves with rtNEAT while the populations rise and fall.
+
+SEE ALSO
+    tcc

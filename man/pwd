@@ -1,0 +1,11 @@
+NAME
+    pwd - show the current folder (built into the shell)
+
+SYNOPSIS
+    pwd
+
+DESCRIPTION
+    Writes the full path of the current folder.
+
+SEE ALSO
+    cd

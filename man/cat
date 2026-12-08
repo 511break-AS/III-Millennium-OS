@@ -1,0 +1,20 @@
+NAME
+    cat - show files, or copy the input to the output
+
+SYNOPSIS
+    cat [FILE...]
+
+DESCRIPTION
+    Writes each FILE on the output, one after another. Without a FILE it
+    copies its input, which is how it sits in the middle of a pipe. With
+    no file and no pipe it reads lines from the keyboard until Ctrl+C.
+
+EXIT STATUS
+    0 if every file was read, 1 if one was missing.
+
+EXAMPLES
+    cat /system/profile          show a file
+    cat a.txt b.txt > both.txt   join two files
+
+SEE ALSO
+    grep, echo, shell

@@ -1,0 +1,16 @@
+NAME
+    insmod - load a driver into the kernel
+
+SYNOPSIS
+    insmod DRIVER
+
+DESCRIPTION
+    Loads the driver file DRIVER (a .drv, full path) into the kernel and
+    starts it. At boot the kernel loads /system/drivers/ac97.drv (sound)
+    and rtl8139.drv (network) by itself.
+
+EXAMPLES
+    insmod /system/drivers/ac97.drv
+
+SEE ALSO
+    pci, dmesg

@@ -1,0 +1,16 @@
+NAME
+    echo - write words
+
+SYNOPSIS
+    echo [WORD...]
+
+DESCRIPTION
+    Writes the words separated by one space, then a new line. Quotes keep
+    spaces inside a word ("a  b").
+
+EXAMPLES
+    echo hello > /hello.txt      make a small file
+    echo more >> /hello.txt      add a line at its end
+
+SEE ALSO
+    cat, shell

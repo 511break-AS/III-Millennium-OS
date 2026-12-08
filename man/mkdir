@@ -1,0 +1,18 @@
+NAME
+    mkdir - make folders
+
+SYNOPSIS
+    mkdir FOLDER...
+
+DESCRIPTION
+    Makes each FOLDER. The folder that holds it must exist already.
+
+EXIT STATUS
+    0, or 1 if one already exists or cannot be made.
+
+EXAMPLES
+    mkdir /work
+    mkdir /work/old /work/new
+
+SEE ALSO
+    rmdir, rm, cd

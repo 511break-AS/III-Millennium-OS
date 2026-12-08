@@ -1,0 +1,35 @@
+NAME
+    ln - make a hard link or a symbolic link
+
+SYNOPSIS
+    ln TARGET NAME
+    ln -s TARGET NAME
+
+DESCRIPTION
+    Without -s, gives the file TARGET a second name, NAME (a hard
+    link). Both names are the same file: a change through one shows
+    through the other, and the file goes only when its last name is
+    deleted. Folders cannot have hard links.
+
+    With -s, NAME becomes a symbolic link: a small file holding the
+    text TARGET, which is followed whenever NAME is used. TARGET can be
+    a file or a folder, and need not exist yet; a relative TARGET is
+    read from the folder holding NAME. Deleting the link leaves TARGET
+    alone; deleting TARGET leaves the link pointing nowhere. ls shows a
+    link as "NAME -> TARGET".
+
+    If NAME is a folder, the link goes inside it with TARGET's name.
+
+OPTIONS
+    -s    make a symbolic link instead of a hard link
+
+EXIT STATUS
+    0 if the link was made, 1 if not.
+
+EXAMPLES
+    ln notes.txt /work/notes.txt
+    ln -s /system/include /inc
+    ln -s ../stdio.h /system/include/antem_libc/stdio.h
+
+SEE ALSO
+    mv, rm, ls

@@ -1,0 +1,14 @@
+NAME
+    disks - list the disks and their partitions
+
+SYNOPSIS
+    disks
+
+DESCRIPTION
+    Every disk the kernel found at boot (the disk in memory, ATA and AHCI
+    hard disks) with its size and model, and its MBR partitions: number,
+    type, size, first sector. Marks the one the system runs from and the
+    writable one. It only reads: nothing is changed.
+
+SEE ALSO
+    fsinfo, dmesg

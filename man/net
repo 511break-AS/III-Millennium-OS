@@ -1,0 +1,13 @@
+NAME
+    net - state of the network card
+
+SYNOPSIS
+    net
+
+DESCRIPTION
+    The network card's driver, its hardware (MAC) address and its
+    interrupt line, or "no driver loaded". Only the RTL8139 card has a
+    driver for now. The kernel runs it.
+
+SEE ALSO
+    ping, arping, http, pci

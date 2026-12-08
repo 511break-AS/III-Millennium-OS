@@ -1,0 +1,13 @@
+NAME
+    fsinfo - size and free space of the file system
+
+SYNOPSIS
+    fsinfo
+
+DESCRIPTION
+    The ext2 file system the system runs from: total and free inodes (one
+    per file or folder), total and free blocks, the block size, and the
+    same in MB.
+
+SEE ALSO
+    disks, meminfo

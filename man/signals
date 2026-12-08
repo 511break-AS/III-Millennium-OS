@@ -1,0 +1,25 @@
+NAME
+    signals - messages that stop, end or wake a program
+
+DESCRIPTION
+    A signal tells a program that something happened. Without a handler
+    each does its default: most end the program (exit code 128 + the
+    signal), STOP and TSTP stop it, CONT continues it. A program may
+    catch or ignore a signal (signal() in the library), except KILL and
+    STOP, which always work.
+
+THE MAIN ONES
+    1  HUP    the terminal was closed            default: end
+    2  INT    Ctrl+C                             default: end
+    9  KILL   kill -9: end now                   cannot be caught
+    15 TERM   kill: please end                   default: end
+    17 CHLD   a child ended or stopped           default: nothing
+    18 CONT   continue (fg, bg, kill -CONT)      always continues
+    19 STOP   kill -STOP: stop now               cannot be caught
+    20 TSTP   Ctrl+Z                             default: stop
+
+    note catches INT, TERM and HUP: instead of vanishing it asks to save
+    unsaved changes. The shell ignores Ctrl+C and Ctrl+Z.
+
+SEE ALSO
+    kill, jobs, fg, bg, terminal

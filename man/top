@@ -1,0 +1,29 @@
+NAME
+    top - how the processors' time is shared
+
+SYNOPSIS
+    top [-n COUNT]
+
+DESCRIPTION
+    Every second: how busy the processors were and how long they slept
+    because nobody needed them (all the processors together; their
+    number is shown when there is more than one), then each process with
+    its share of the last second (CPU), all its processor time since it
+    started (TIME) and its name. A share is of one processor, as on
+    Linux: with two processors the shares can add up to 200%. With more
+    than one processor a second line says how much of their time went
+    in waiting for the kernel lock (the kernel is entered by one
+    processor at a time): if it grows, that lock is what slows them.
+    "kernel main loop" is the kernel delivering mouse, keyboard and
+    network events; it runs on the first processor only. It refreshes
+    until Ctrl+C.
+
+OPTIONS
+    -n COUNT  stop after COUNT refreshes
+
+EXAMPLES
+    top
+    top -n 1             one look, then the prompt
+
+SEE ALSO
+    ps, prof, kill

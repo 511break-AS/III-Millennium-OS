@@ -1,0 +1,12 @@
+NAME
+    uname - the system's name and version
+
+SYNOPSIS
+    uname
+
+DESCRIPTION
+    The name of the system, its version, the processor family it runs on
+    and its author.
+
+SEE ALSO
+    time, dmesg

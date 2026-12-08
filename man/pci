@@ -1,0 +1,13 @@
+NAME
+    pci - list the devices on the PCI bus
+
+SYNOPSIS
+    pci
+
+DESCRIPTION
+    Every device the kernel sees on the PCI bus: bus, slot and function,
+    vendor and device numbers, and its class (disk controller, video,
+    network, sound...). The kernel runs it.
+
+SEE ALSO
+    disks, net, insmod

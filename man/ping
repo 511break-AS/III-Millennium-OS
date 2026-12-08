@@ -1,0 +1,13 @@
+NAME
+    ping - check that the network answers
+
+SYNOPSIS
+    ping
+
+DESCRIPTION
+    Sends an ICMP echo to the gateway (10.0.2.2, the computer running
+    QEMU) and tells whether, and how fast, it answers. The kernel runs
+    it.
+
+SEE ALSO
+    net, arping, http

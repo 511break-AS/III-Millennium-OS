@@ -1,0 +1,12 @@
+NAME
+    time - date, time and time since start
+
+SYNOPSIS
+    time
+
+DESCRIPTION
+    The date and time of the motherboard's clock, and how long the system
+    has been on.
+
+SEE ALSO
+    uname

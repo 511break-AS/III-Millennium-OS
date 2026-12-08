@@ -1,0 +1,21 @@
+NAME
+    theme - show or change the desktop's theme
+
+SYNOPSIS
+    theme [THEME]
+
+DESCRIPTION
+    Without THEME, the theme in use. With THEME, applies it: a name alone
+    is looked for in /system/themes, and ".json" is added if missing. The
+    desktop and every window change at once, and the choice is saved in
+    /system/config/system.conf for the next start.
+
+EXIT STATUS
+    0, or 1 if the theme does not exist or is not valid.
+
+EXAMPLES
+    theme sea
+    theme /system/themes/sea.json
+
+SEE ALSO
+    desktop

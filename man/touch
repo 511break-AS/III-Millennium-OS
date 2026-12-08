@@ -1,0 +1,15 @@
+NAME
+    touch - make empty files
+
+SYNOPSIS
+    touch FILE...
+
+DESCRIPTION
+    Makes each FILE that does not exist, empty. Files that exist stay as
+    they are (the file system keeps no modification dates to update).
+
+EXIT STATUS
+    0, or 1 if a file cannot be made.
+
+SEE ALSO
+    echo, rm

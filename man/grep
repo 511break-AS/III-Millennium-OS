@@ -1,0 +1,25 @@
+NAME
+    grep - lines that contain a text
+
+SYNOPSIS
+    grep [-i] TEXT [FILE...]
+
+DESCRIPTION
+    Writes the lines of the FILEs (without one, of its input) that contain
+    TEXT. Upper and lower case count as different, unless -i is given.
+    Quotes allow spaces in TEXT.
+
+OPTIONS
+    -i  upper and lower case alike (accented letters too)
+
+EXIT STATUS
+    0 if a line was found, 1 if none: grep x && echo found works as on
+    Linux. 2 without TEXT.
+
+EXAMPLES
+    ls /apps | grep calc
+    dmesg | grep -i video
+    grep theme /system/config/system.conf
+
+SEE ALSO
+    cat, ls, shell

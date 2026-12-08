@@ -1,0 +1,15 @@
+NAME
+    rmdir - delete empty folders
+
+SYNOPSIS
+    rmdir FOLDER...
+
+DESCRIPTION
+    Deletes each FOLDER if it is empty. For a folder with things inside,
+    rm -r.
+
+EXIT STATUS
+    0, or 1 if one is not a folder or not empty.
+
+SEE ALSO
+    mkdir, rm

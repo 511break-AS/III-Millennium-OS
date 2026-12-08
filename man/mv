@@ -1,0 +1,23 @@
+NAME
+    mv - move or rename a file or a folder
+
+SYNOPSIS
+    mv SOURCE DEST
+
+DESCRIPTION
+    Moves SOURCE (a file, a folder or a symbolic link) to DEST: a new
+    name, or a folder to go into with the same name. Nothing is copied:
+    the new name points at the same file and the old one goes, so even
+    a large folder moves at once. A file already at DEST is replaced; a
+    folder there is not, and a folder cannot go inside itself.
+
+EXIT STATUS
+    0 if moved, 1 if not.
+
+EXAMPLES
+    mv draft.txt final.txt
+    mv final.txt /work
+    mv /work /old_work
+
+SEE ALSO
+    cp, rm, ln

@@ -1,0 +1,14 @@
+NAME
+    desktop - start the graphical desktop
+
+SYNOPSIS
+    desktop
+
+DESCRIPTION
+    Starts the desktop (/system/de.edxi) and waits for it to end, as
+    startx does on Linux. The desktop takes the screen from the console.
+    Ctrl+F12 closes it with all its windows: the screen goes back to the
+    console and the prompt comes back. At boot /system/profile runs it.
+
+SEE ALSO
+    terminal, shell

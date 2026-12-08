@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 1000" width="1600" height="1000">
+  <!-- Third-Millennium OS - wallpaper "Sea": the sky and three rows of
+       waves, in the colours of the Sea theme. 16:10; on other screens the
+       edges are cut (the desktop covers the screen with it). -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#9ccbef"/>
+      <stop offset="0.55" stop-color="#dcecf9"/>
+      <stop offset="0.62" stop-color="#f4f9fd"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.25" stop-color="#ffffff" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a9d2f1"/>
+      <stop offset="1" stop-color="#6aa8dc"/>
+    </linearGradient>
+    <linearGradient id="mid" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5d9fd8"/>
+      <stop offset="1" stop-color="#2d69b0"/>
+    </linearGradient>
+    <linearGradient id="near" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a63a8"/>
+      <stop offset="1" stop-color="#0f2f5e"/>
+    </linearGradient>
+    <linearGradient id="glint" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.6"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1600" height="1000" fill="url(#sky)"/>
+  <circle cx="1120" cy="420" r="360" fill="url(#sun)"/>
+  <!-- the far sea, with the sun's path on it -->
+  <path d="M0 610 C200 596 400 622 600 606 C800 590 1000 618 1200 604 C1380 592 1500 612 1600 602 L1600 1000 L0 1000 Z" fill="url(#far)"/>
+  <rect x="960" y="612" width="320" height="6" rx="3" fill="url(#glint)"/>
+  <rect x="1000" y="628" width="240" height="5" rx="2.5" fill="url(#glint)"/>
+  <rect x="1040" y="644" width="160" height="4" rx="2" fill="url(#glint)"/>
+  <!-- the middle row -->
+  <path d="M0 720 C160 690 300 740 480 714 C660 688 780 742 980 716 C1180 690 1320 744 1600 708 L1600 1000 L0 1000 Z" fill="url(#mid)"/>
+  <path d="M0 720 C160 690 300 740 480 714 C660 688 780 742 980 716 C1180 690 1320 744 1600 708" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="3"/>
+  <!-- the near row -->
+  <path d="M0 850 C220 800 380 880 620 840 C860 800 1000 890 1240 846 C1400 818 1500 850 1600 832 L1600 1000 L0 1000 Z" fill="url(#near)"/>
+  <path d="M0 850 C220 800 380 880 620 840 C860 800 1000 890 1240 846 C1400 818 1500 850 1600 832" fill="none" stroke="#ffffff" stroke-opacity="0.3" stroke-width="4"/>
+</svg>

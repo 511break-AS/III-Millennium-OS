@@ -1,0 +1,20 @@
+NAME
+    prof - where a program spends its time
+
+SYNOPSIS
+    prof PID [SECONDS]
+
+DESCRIPTION
+    For SECONDS (5 without it) the kernel notes, at each of its timer's
+    ticks that finds process PID running, the address it was at. prof
+    lists the addresses met most often, in groups of 64 bytes, with their
+    share. Addresses from 0x40000010 up are the program's own; lower ones
+    (marked "kernel") are the kernel's, in a syscall or a page fault.
+    To know the functions: link the program as ELF on the computer it was
+    built on and look the addresses up with nm (see CLAUDE.md).
+
+EXAMPLES
+    prof 4 8             the desktop (pid 4, see ps), for 8 seconds
+
+SEE ALSO
+    top, ps

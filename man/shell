@@ -1,0 +1,41 @@
+NAME
+    shell - the command interpreter
+
+DESCRIPTION
+    The shell reads one line at a time, splits it into words (quotes keep
+    spaces inside a word) and runs it. A command is built into the shell
+    (cd, pwd, exit, jobs, fg, bg, help) or a program: NAME is looked for
+    in /system/sys_apps/commands, then in /apps (so "note" opens the
+    notepad); a word with "/" is a path.
+
+OPERATORS
+    a | b      the output of a is the input of b
+    a ; b      a, then b
+    a && b     b only if a succeeded (exit code 0)
+    a &        a in the background: the prompt comes back at once
+    a > FILE   the output goes into FILE, emptied first
+    a >> FILE  the output goes at the end of FILE
+    a < FILE   the input comes from FILE
+
+JOBS
+    Each line is a job. Ctrl+C ends the one in the foreground, Ctrl+Z
+    stops it; fg and bg continue it, jobs lists them. Ctrl+C or Ctrl+Z
+    also skip the rest of the line.
+
+EXIT CODES
+    0 success, 1 failure, 2 used wrong, 127 command not found,
+    128 + N ended by signal N (130 Ctrl+C, 143 kill, 137 kill -9).
+
+STARTUP
+    "shell -l" (the console's first shell) runs the lines of
+    /system/profile first; lines starting with "#" are skipped.
+
+SCRIPTS
+    "shell FILE" runs the lines of FILE, one command each ("#" lines and
+    empty ones skipped), and ends with the last command's exit code. A
+    text file run as a command (./build.sh) is a script too: the shell
+    gives it to a new shell, as #! does on Unix. Example: the library's
+    /system/src/libc/build.sh, which tcc runs to rebuild it.
+
+SEE ALSO
+    terminal, signals, help, man
